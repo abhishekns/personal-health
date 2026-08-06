@@ -2,6 +2,59 @@
 
 This is the minimum discovery checklist. Each domain must be classified as **MVP**, **later**, **not applicable**, or **prohibited**, with rationale and owner. “Later” and “not applicable” are valid only when explicit; silence is a gap.
 
+## MVP classification
+
+This classification applies to the scope in
+[`product-discovery.md`](product-discovery.md). Owners are accountable roles; named
+people must be assigned before public release. A domain marked **MVP** includes only
+the subset bounded by that scope, not every capability in its checklist.
+
+| # | Domain | Classification | Rationale | Accountable owner |
+|---:|---|---|---|---|
+| 1 | Product, users, and governance | MVP | Intended use, claims, adult audience, global rollout gates, and owner assignments are release foundations. | Product owner |
+| 2 | Identity, profile, and household | MVP | Local single-adult preferences are needed; accounts, verification, household, and delegated access are later. | Product owner |
+| 3 | Goals, preferences, and personalization | MVP | User-controlled wellness goals and explainable low-risk personalization are core, with generic fallback. | Product owner |
+| 4 | Nutrition and food | MVP | Manual nutrition logging is a core outcome; OCR, barcode, planning, and licensed databases are later. | Product owner |
+| 5 | Hydration | MVP | Manual beverage logging and safe optional goals are core. | Product owner |
+| 6 | Physical activity and exercise | MVP | Manual logging and selected Health Connect reads are core; prescriptive progression is excluded. | Product owner |
+| 7 | Mobility, function, and rehabilitation | Later | Basic activity can represent mobility, but rehabilitation and fall workflows require separate safety scope. | Clinical-safety owner |
+| 8 | Sleep and recovery | MVP | Manual sleep logging and selected Health Connect reads are core; clinical sleep interpretation is excluded. | Product owner |
+| 9 | Mental, emotional, and social wellbeing | Later | Sensitive journaling, questionnaires, and crisis pathways require separate privacy and safety scope. | Clinical-safety owner |
+| 10 | Lifestyle and habits | Later | Context fields may follow, but substance and exposure tracking are not required for the first useful release. | Product owner |
+| 11 | Body measurements and vital signs | MVP | A bounded set of measurements is included with provenance and neutral presentation. | Data steward |
+| 12 | Symptoms, pain, and episodes | Later | Symptom and red-flag behavior needs a separately approved safety boundary. | Clinical-safety owner |
+| 13 | Conditions, diagnoses, and problem list | Later | The MVP is a wellness tracker, not a clinical record. | Product owner |
+| 14 | Medical and clinical history | Later | Clinical history is outside the first wellness release. | Product owner |
+| 15 | Family history and genetics | Later | High-sensitivity family and genetic data needs separate purpose and controls. | Privacy owner |
+| 16 | Allergies, intolerances, and adverse reactions | Later | Dietary exclusions may be preferences, but clinical allergy records and interaction checks are outside MVP. | Clinical-safety owner |
+| 17 | Medications and supplements | Later | Medication management requires separate evidence, reconciliation, and safety requirements. | Clinical-safety owner |
+| 18 | Immunizations | Later | Immunization records and jurisdictional schedules are outside MVP. | Product owner |
+| 19 | Preventive care and screenings | Later | Jurisdiction- and risk-specific recommendations require separate reviewed scope. | Clinical-safety owner |
+| 20 | Labs, pathology, and diagnostic tests | Later | Diagnostic records and interpretation are outside MVP. | Product owner |
+| 21 | Imaging and other diagnostics | Later | Diagnostic document and image handling is outside MVP. | Product owner |
+| 22 | Encounters, providers, facilities, and care team | Later | The single-user wellness release has no provider workflow. | Product owner |
+| 23 | Care plans, tasks, and goals | Later | User wellness goals are in domain 3; clinician-authored plans are deferred. | Product owner |
+| 24 | Documents and records management | Later | The MVP uses structured entries and export, not health-document storage or OCR. | Product owner |
+| 25 | Devices, wearables, and platform health stores | MVP | Selected Health Connect read access is included with granular permission and reconciliation. | Data steward |
+| 26 | Interoperability and health-record exchange | Later | FHIR, SMART, ABDM/ABHA, and clinical exchange are deferred. | Product owner |
+| 27 | Consent, sharing, and caregiver access | Later | Health Connect permission is MVP; recipient sharing and delegated access are deferred. | Privacy owner |
+| 28 | Privacy rights and data lifecycle | MVP | Notice, correction, export, deletion, retention, and no-advertising rules are release-critical. | Privacy owner |
+| 29 | Insights, trends, and correlations | MVP | Transparent wellness summaries and non-causal trends are core. | Data steward |
+| 30 | Recommendations, coaching, and education | MVP | Only explainable, low-risk, opt-out wellness suggestions and reviewed education are included. | Clinical-safety owner |
+| 31 | Alerts, reminders, and notifications | MVP | Optional reminders, quiet hours, expiry, timezone handling, and sensitive wording are included; clinical alerts are prohibited. | Product owner |
+| 32 | AI assistant and automation | Prohibited | Generative or model-based assistance is outside MVP; deterministic rule-based suggestions are governed by domain 30. | Product owner |
+| 33 | Emergency, crisis, and safety | MVP | Limitations and safe boundaries must be explicit; emergency monitoring and generative triage are prohibited. | Clinical-safety owner |
+| 34 | Accessibility, inclusion, and health literacy | MVP | Accessible core flows, charts, language, and non-stigmatizing UX are release requirements. | Accessibility owner |
+| 35 | Localization and regionalization | MVP | Locale, units, dates, timezone, and rollout-by-region controls are necessary for a global target. | Product owner |
+| 36 | Security | MVP | Authentication is not needed locally, but encryption, secure storage, dependency controls, and incident readiness are mandatory. | Security owner |
+| 37 | Data quality and provenance | MVP | Manual and imported data must preserve source, confidence, correction, and transformation history. | Data steward |
+| 38 | Offline, sync, and resilience | MVP | Offline operation is core; cloud sync is later, while import retries and recovery remain required. | Engineering owner |
+| 39 | Performance and scalability | MVP | Android startup, storage, battery, import, chart, and export budgets are needed; cloud scale is later. | Engineering owner |
+| 40 | Observability, support, and operations | MVP | Privacy-safe diagnostics, release controls, and incident operation are required even without health telemetry. | Incident owner |
+| 41 | Testing and validation | MVP | Functional, accessibility, security, migration, offline, Health Connect, and rule tests gate release. | Engineering owner |
+| 42 | Compliance and market readiness | MVP | Applicability and store-region review are required before each regional release; no blanket compliance claim is permitted. | Privacy owner |
+| 43 | Commercial, research, and ecosystem considerations | MVP | No advertising, employer/insurer access, or research use; subscription and vendors remain later decisions. | Product owner |
+
 ## 1. Product, users, and governance
 - Vision, intended use, claims, target populations, age limits, jurisdictions, languages, and platforms.
 - Wellness versus clinical/regulated boundaries for every capability.

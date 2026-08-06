@@ -135,12 +135,9 @@ class MutableBackupPassphrase private constructor(
          * Takes ownership after creation-strength validation. Confirmation is a UI/use-case
          * responsibility and must happen before calling this function.
          */
-        fun forBackupCreation(
-            value: CharArray,
-            policy: BackupPassphrasePolicy = BackupPassphrasePolicy.APPROVED_CREATION,
-        ): MutableBackupPassphrase {
+        fun forBackupCreation(value: CharArray): MutableBackupPassphrase {
             try {
-                policy.requireValid(value)
+                BackupPassphrasePolicy.APPROVED_CREATION.requireValid(value)
             } catch (failure: Exception) {
                 value.fill('\u0000')
                 throw failure
@@ -150,7 +147,7 @@ class MutableBackupPassphrase private constructor(
     }
 }
 
-data class BackupPassphrasePolicy(
+internal data class BackupPassphrasePolicy(
     val minimumCodePoints: Int,
     val maximumCodePoints: Int,
     val minimumDistinctCodePoints: Int,

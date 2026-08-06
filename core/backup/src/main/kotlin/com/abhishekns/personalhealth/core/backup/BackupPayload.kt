@@ -288,7 +288,7 @@ internal class BackupPayloadCodec(
                     (it as? JsonValue.StringValue)?.value ?: error("Invalid changed field")
                 }
                 require(fields.isNotEmpty() && fields.toSet().size == fields.size)
-                require(fields.all { FIELD_PATH.matches(it) })
+                require(fields.all { it.length in 1..120 && FIELD_PATH.matches(it) })
             }
             else -> error("Unsupported revision change")
         }

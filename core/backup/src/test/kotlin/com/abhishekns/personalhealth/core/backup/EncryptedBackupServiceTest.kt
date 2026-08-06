@@ -234,6 +234,12 @@ class EncryptedBackupServiceTest {
 
     @Test
     fun `creation policy is Unicode aware and rejects weak secrets before destination access`() {
+        val empty = CharArray(0)
+        val permissiveInternalPolicy = BackupPassphrasePolicy(0, 256, 0)
+        permissiveInternalPolicy.requireValid(empty)
+        assertFailsWith<IllegalArgumentException> {
+            MutableBackupPassphrase.forBackupCreation(empty)
+        }
         val short = "short".toCharArray()
         assertFailsWith<IllegalArgumentException> {
             MutableBackupPassphrase.forBackupCreation(short)
@@ -376,6 +382,53 @@ class EncryptedBackupServiceTest {
     }
 
     @Test
+    fun `changed field path accepts 120 and rejects 121 during creation and readback`() {
+        val codec = BackupPayloadCodec(BackupLimits())
+        val acceptedPath = "a".repeat(120)
+        val rejectedPath = "a".repeat(121)
+        val accepted = snapshotWithCorrection(acceptedPath)
+        val prepared = codec.prepare(
+            listOf(accepted),
+            Instant.parse("2026-08-06T08:00:00Z"),
+            "0.1.0",
+        )
+        val validZip = ByteArrayOutputStream().also { codec.write(prepared, it) }.toByteArray()
+        codec.verify(validZip, prepared.selectedCategories)
+
+        assertFailsWith<IllegalArgumentException> {
+            codec.prepare(
+                listOf(snapshotWithCorrection(rejectedPath)),
+                Instant.parse("2026-08-06T08:00:00Z"),
+                "0.1.0",
+            )
+        }
+
+        val originalData = prepared.entries.single { it.name == "data/hydration.json" }
+        val changedData = originalData.bytes.toString(Charsets.UTF_8)
+            .replace(acceptedPath, rejectedPath)
+            .toByteArray()
+        val originalChecksum = originalData.bytes.sha256()
+        val changedChecksum = changedData.sha256()
+        val changedEntries = prepared.entries.map { entry ->
+            when (entry.name) {
+                originalData.name -> entry.copy(bytes = changedData)
+                "manifest.json" -> entry.copy(
+                    bytes = entry.bytes.toString(Charsets.UTF_8)
+                        .replace(originalChecksum, changedChecksum)
+                        .toByteArray(),
+                )
+                else -> entry
+            }
+        }
+        val changedZip = ByteArrayOutputStream().also {
+            codec.write(prepared.copy(entries = changedEntries), it)
+        }.toByteArray()
+        assertFailsWith<IllegalArgumentException> {
+            codec.verify(changedZip, prepared.selectedCategories)
+        }
+    }
+
+    @Test
     fun `entry bound accepts 64 non-empty categories and rejects 65`() {
         val codec = BackupPayloadCodec(BackupLimits())
         val maximum = (0 until MAXIMUM_BACKUP_CATEGORIES).map {
@@ -467,6 +520,7 @@ class EncryptedBackupServiceTest {
                             "precision" to "date".json(),
                             "value" to "2026-08-06".json(),
                         )
+
                     } else {
                         jsonObject(
                             "kind" to "offset-date-time".json(),
@@ -521,6 +575,36 @@ class EncryptedBackupServiceTest {
                 )
             },
         )
+
+    private fun snapshotWithCorrection(changedField: String): BackupCategorySnapshot {
+        val snapshot = snapshot(HYDRATION, 1)
+        val record = snapshot.records.single()
+        val firstRevision = (record.fields.getValue("revisions") as JsonValue.ArrayValue)
+            .values.single() as JsonValue.ObjectValue
+        val correction = jsonObject(
+            "change" to jsonObject(
+                "changedFields" to jsonArray(listOf(changedField.json())),
+                "kind" to "correction".json(),
+                "previousRevisionId" to firstRevision.fields.getValue("revisionId"),
+                "reason" to JsonValue.NullValue,
+            ),
+            "createdAt" to "2026-08-06T09:00:00Z".json(),
+            "number" to 2.json(),
+            "payload" to firstRevision.fields.getValue("payload"),
+            "provenance" to firstRevision.fields.getValue("provenance"),
+            "recordId" to firstRevision.fields.getValue("recordId"),
+            "revisionId" to "20000000-0000-0000-0000-000000000001".json(),
+        )
+        return snapshot.copy(
+            records = listOf(
+                JsonValue.ObjectValue(
+                    record.fields + (
+                        "revisions" to JsonValue.ArrayValue(listOf(firstRevision, correction))
+                        ),
+                ),
+            ),
+        )
+    }
 
     private fun secret(): MutableBackupPassphrase =
         MutableBackupPassphrase.forBackupCreation("strong passphrase".toCharArray())

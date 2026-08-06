@@ -138,6 +138,16 @@ sealed interface DeleteRecordResult {
     ) : DeleteRecordResult
 }
 
+sealed interface SecureCleanupResult {
+    data object NoPendingCleanup : SecureCleanupResult
+
+    data object Completed : SecureCleanupResult
+
+    data class Failed(
+        val failure: PersistenceFailure,
+    ) : SecureCleanupResult
+}
+
 interface WellnessRecordRepository<P : RecordPayload> {
     suspend fun create(command: CreateRecordCommand<P>): CreateRecordResult<P>
 
@@ -161,6 +171,10 @@ interface WellnessRecordRepository<P : RecordPayload> {
     ): ChangeRecordStatusResult<P>
 
     suspend fun permanentlyDelete(command: DeleteRecordCommand): DeleteRecordResult
+
+    suspend fun hasPendingSecureCleanup(): Boolean
+
+    suspend fun retryPendingSecureCleanup(): SecureCleanupResult
 }
 
 fun <P : RecordPayload> WellnessRecord<P>.expectedVersion(): ExpectedRecordVersion =

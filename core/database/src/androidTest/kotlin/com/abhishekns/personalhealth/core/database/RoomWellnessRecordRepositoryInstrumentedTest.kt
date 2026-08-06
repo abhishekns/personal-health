@@ -16,6 +16,7 @@ import com.abhishekns.personalhealth.core.data.PersistenceConflict
 import com.abhishekns.personalhealth.core.data.PersistenceFailure
 import com.abhishekns.personalhealth.core.data.RecordPayloadCodec
 import com.abhishekns.personalhealth.core.data.RecordQuery
+import com.abhishekns.personalhealth.core.data.SecureCleanupResult
 import com.abhishekns.personalhealth.core.data.expectedVersion
 import com.abhishekns.personalhealth.core.domain.CommonRecordValidator
 import com.abhishekns.personalhealth.core.domain.CreateRecordCommand
@@ -386,12 +387,128 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
             result,
         )
         assertNull(repository.read(created.recordId, includeEnteredInError = true))
+        assertTrue(repository.hasPendingSecureCleanup())
         assertEquals(
-            listOf("SUCCESS", "FAILURE"),
+            listOf("FAILURE"),
             database.wellnessRecords().auditEvents()
                 .filter { it.eventType == "DELETE" }
                 .map { it.result },
         )
+    }
+
+    @Test
+    fun independentCleanupRetryClearsPendingStateAndIsIdempotent() = runTest {
+        val finalizationResults = ArrayDeque(listOf(false, true))
+        val cleanupTime = baseTime.plusSeconds(10)
+        val repository = repository(
+            deletionFinalizer = DeletionFinalizer {
+                finalizationResults.removeFirst()
+            },
+            cleanupTimeSource = CleanupTimeSource { cleanupTime },
+        )
+        val created = assertIs<CreateRecordResult.Created<TestPayload>>(
+            repository.create(command("retry-cleanup-without-identifier")),
+        ).record
+
+        assertEquals(
+            DeleteRecordResult.Failed(PersistenceFailure.SecureDeletionIncomplete),
+            repository.permanentlyDelete(
+                DeleteRecordCommand(
+                    created.recordId,
+                    created.expectedVersion(),
+                    created.modifiedAt.plusSeconds(1),
+                ),
+            ),
+        )
+        assertNull(repository.read(created.recordId, includeEnteredInError = true))
+        assertTrue(repository.hasPendingSecureCleanup())
+
+        assertEquals(SecureCleanupResult.Completed, repository.retryPendingSecureCleanup())
+        assertTrue(!repository.hasPendingSecureCleanup())
+        assertEquals(
+            SecureCleanupResult.NoPendingCleanup,
+            repository.retryPendingSecureCleanup(),
+        )
+        assertEquals(
+            listOf(
+                "DELETE" to "FAILURE",
+                "SECURE_CLEANUP" to "SUCCESS",
+            ),
+            database.wellnessRecords().auditEvents()
+                .filter { it.eventType == "DELETE" || it.eventType == "SECURE_CLEANUP" }
+                .map { it.eventType to it.result },
+        )
+        assertTrue(
+            database.wellnessRecords().auditEvents()
+                .filter { it.eventType == "DELETE" || it.eventType == "SECURE_CLEANUP" }
+                .all { it.recordId == null },
+        )
+        assertEquals(0, rowCount("secure_cleanup_state"))
+    }
+
+    @Test
+    fun cleanupAuditFailureLeavesPendingStateForAnotherRetry() = runTest {
+        val initialAuditIds = ArrayDeque(listOf("create", "delete-failure"))
+        val failedAuditRepository = repository(
+            auditIds = AuditEventIdGenerator { initialAuditIds.removeFirst() },
+            deletionFinalizer = DeletionFinalizer { false },
+        )
+        val created = assertIs<CreateRecordResult.Created<TestPayload>>(
+            failedAuditRepository.create(command("audit-failure-cleanup")),
+        ).record
+        assertEquals(
+            DeleteRecordResult.Failed(PersistenceFailure.SecureDeletionIncomplete),
+            failedAuditRepository.permanentlyDelete(
+                DeleteRecordCommand(
+                    created.recordId,
+                    created.expectedVersion(),
+                    created.modifiedAt.plusSeconds(1),
+                ),
+            ),
+        )
+        val retryWithFailedAudit = repository(
+            auditIds = AuditEventIdGenerator { "delete-failure" },
+            deletionFinalizer = DeletionFinalizer { true },
+        )
+
+        assertEquals(
+            SecureCleanupResult.Failed(PersistenceFailure.AuditUnavailable),
+            retryWithFailedAudit.retryPendingSecureCleanup(),
+        )
+        assertTrue(retryWithFailedAudit.hasPendingSecureCleanup())
+
+        val successfulRetry = repository(
+            auditIds = AuditEventIdGenerator { "cleanup-success" },
+            deletionFinalizer = DeletionFinalizer { true },
+        )
+        assertEquals(SecureCleanupResult.Completed, successfulRetry.retryPendingSecureCleanup())
+        assertTrue(!successfulRetry.hasPendingSecureCleanup())
+    }
+
+    @Test
+    fun newerPendingGenerationIsNotClearedByAnOlderCleanupAttempt() = runTest {
+        val repository = repository(
+            deletionFinalizer = DeletionFinalizer {
+                database.wellnessRecords().advanceSecureCleanupGeneration()
+                true
+            },
+        )
+        val created = assertIs<CreateRecordResult.Created<TestPayload>>(
+            repository.create(command("newer-pending-generation")),
+        ).record
+
+        assertEquals(
+            DeleteRecordResult.Failed(PersistenceFailure.SecureDeletionIncomplete),
+            repository.permanentlyDelete(
+                DeleteRecordCommand(
+                    created.recordId,
+                    created.expectedVersion(),
+                    created.modifiedAt.plusSeconds(1),
+                ),
+            ),
+        )
+        assertTrue(repository.hasPendingSecureCleanup())
+        assertEquals(1, rowCount("secure_cleanup_state"))
     }
 
     @Test
@@ -417,12 +534,29 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
     }
 
     @Test
+    fun migrationThreeToFourAddsOnlyNonIdentifyingCleanupState() {
+        val sqlite = database.openHelper.writableDatabase
+        sqlite.execSQL("DROP TABLE secure_cleanup_state")
+
+        WellnessDatabase.MIGRATION_3_4.migrate(sqlite)
+
+        val cleanupColumns = sqlite.query("PRAGMA table_info(secure_cleanup_state)").use { cursor ->
+            buildSet {
+                val nameIndex = cursor.getColumnIndexOrThrow("name")
+                while (cursor.moveToNext()) add(cursor.getString(nameIndex))
+            }
+        }
+        assertEquals(setOf("state_key", "generation"), cleanupColumns)
+    }
+
+    @Test
     fun foreignKeysAndAuditColumnAllowListAreEnforced() {
         val sqlite = database.openHelper.writableDatabase
         val foreignKeys = sqlite.query("PRAGMA foreign_keys").use { cursor ->
             check(cursor.moveToFirst())
             cursor.getInt(0)
         }
+
         val auditColumns = sqlite.query("PRAGMA table_info(record_audit_events)").use { cursor ->
             buildSet {
                 val nameIndex = cursor.getColumnIndexOrThrow("name")
@@ -447,6 +581,13 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
             ),
             auditColumns,
         )
+        val cleanupColumns = sqlite.query("PRAGMA table_info(secure_cleanup_state)").use { cursor ->
+            buildSet {
+                val nameIndex = cursor.getColumnIndexOrThrow("name")
+                while (cursor.moveToNext()) add(cursor.getString(nameIndex))
+            }
+        }
+        assertEquals(setOf("state_key", "generation"), cleanupColumns)
         assertFails {
             sqlite.execSQL(
                 """
@@ -532,6 +673,7 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
             UUID.randomUUID().toString()
         },
         deletionFinalizer: DeletionFinalizer = TruncateWalDeletionFinalizer,
+        cleanupTimeSource: CleanupTimeSource = SystemCleanupTimeSource,
     ): RoomWellnessRecordRepository<TestPayload> =
         RoomWellnessRecordRepository(
             database = database,
@@ -541,6 +683,7 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
             validator = validator,
             auditIds = auditIds,
             deletionFinalizer = deletionFinalizer,
+            cleanupTimeSource = cleanupTimeSource,
         )
 
     private fun command(

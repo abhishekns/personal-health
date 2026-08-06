@@ -18,9 +18,15 @@ The packaged SQLCipher `arm64-v8a` and `x86_64` ELF load segments are aligned to
 SQLCipher documents 16 KB support from 4.6.1 onward; 4.17.0 is a later release.
 
 Permanent per-record deletion enables SQLite/SQLCipher `secure_delete` on every
-database connection and requires a successful truncating WAL checkpoint before the
-repository reports completion. Instrumented coverage checks the pragma, cascade
-removal, WAL truncation, and known-seed absence from app-managed encrypted artifacts.
-Release evidence still requires this residue test on representative physical devices;
-the encrypted-artifact scan is practical regression evidence, not a forensic erasure
+database connection. The logical delete transaction also writes a singleton,
+non-identifying pending-cleanup marker. The repository reports completion only after
+a successful truncating WAL checkpoint and an atomic marker-clear/completion-audit
+transaction. A failed checkpoint leaves the marker durable across restart so startup
+maintenance can call `retryPendingSecureCleanup()` without retaining a deleted record
+identifier or value.
+
+Instrumented coverage checks the pragma, cascade removal, durable retry, WAL
+truncation, and known-seed absence from app-managed encrypted artifacts. Release
+evidence still requires this residue test on representative physical devices; the
+encrypted-artifact scan is practical regression evidence, not a forensic erasure
 guarantee for flash media.

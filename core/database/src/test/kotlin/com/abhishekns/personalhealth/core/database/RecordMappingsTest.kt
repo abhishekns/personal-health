@@ -122,7 +122,15 @@ class RecordMappingsTest {
             fields,
         )
         assertEquals(
-            setOf("CREATE", "CORRECT", "STATUS_CHANGE", "DELETE", "MIGRATION", "INTEGRITY"),
+            setOf(
+                "CREATE",
+                "CORRECT",
+                "STATUS_CHANGE",
+                "DELETE",
+                "SECURE_CLEANUP",
+                "MIGRATION",
+                "INTEGRITY",
+            ),
             AuditEventType.entries.map { it.name }.toSet(),
         )
     }

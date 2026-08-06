@@ -8,7 +8,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.abhishekns.personalhealth.core.data.CreateRecordResult
 import com.abhishekns.personalhealth.core.data.DeleteRecordCommand
 import com.abhishekns.personalhealth.core.data.DeleteRecordResult
+import com.abhishekns.personalhealth.core.data.PersistenceFailure
 import com.abhishekns.personalhealth.core.data.RecordPayloadCodec
+import com.abhishekns.personalhealth.core.data.SecureCleanupResult
 import com.abhishekns.personalhealth.core.data.expectedVersion
 import com.abhishekns.personalhealth.core.domain.CommonRecordValidator
 import com.abhishekns.personalhealth.core.domain.CreateRecordCommand
@@ -136,6 +138,52 @@ class EncryptedDatabaseInstrumentedTest {
     }
 
     @Test
+    fun pendingSecureCleanupSurvivesReopenAndCanBeRetried() = runBlocking {
+        val first = assertIs<EncryptedDatabaseState.Ready>(bootstrap().open())
+        val failingRepository = encryptedRepository(
+            first.database,
+            deletionFinalizer = DeletionFinalizer { false },
+        )
+        val created = assertIs<CreateRecordResult.Created<EncryptedTestPayload>>(
+            failingRepository.create(encryptedCommand("pending-across-reopen")),
+        ).record
+        assertEquals(
+            DeleteRecordResult.Failed(PersistenceFailure.SecureDeletionIncomplete),
+            failingRepository.permanentlyDelete(
+                DeleteRecordCommand(
+                    recordId = created.recordId,
+                    expectedVersion = created.expectedVersion(),
+                    deletedAt = created.modifiedAt.plusSeconds(1),
+                ),
+            ),
+        )
+        assertTrue(failingRepository.hasPendingSecureCleanup())
+        first.database.close()
+
+        val reopened = assertIs<EncryptedDatabaseState.Ready>(bootstrap().open())
+        val retryRepository = encryptedRepository(
+            reopened.database,
+            cleanupTimeSource = CleanupTimeSource { encryptedTime.plusSeconds(2) },
+        )
+        assertTrue(retryRepository.hasPendingSecureCleanup())
+        assertEquals(
+            SecureCleanupResult.Completed,
+            retryRepository.retryPendingSecureCleanup(),
+        )
+        assertTrue(!retryRepository.hasPendingSecureCleanup())
+        assertEquals(
+            listOf(
+                "DELETE" to "FAILURE",
+                "SECURE_CLEANUP" to "SUCCESS",
+            ),
+            reopened.database.wellnessRecords().auditEvents()
+                .filter { it.eventType == "DELETE" || it.eventType == "SECURE_CLEANUP" }
+                .map { it.eventType to it.result },
+        )
+        reopened.database.close()
+    }
+
+    @Test
     fun wrongDatabaseKeyFailsClosed() {
         val opened = assertIs<EncryptedDatabaseState.Ready>(bootstrap().open())
         opened.database.storageMetadata().put(
@@ -256,7 +304,7 @@ class EncryptedDatabaseInstrumentedTest {
             opened.database.storageMetadata().find("migration-seed"),
         )
         assertEquals(
-            listOf("MIGRATION"),
+            listOf("MIGRATION", "MIGRATION"),
             runBlocking {
                 opened.database.wellnessRecords().auditEvents().map { it.eventType }
             },
@@ -281,7 +329,7 @@ class EncryptedDatabaseInstrumentedTest {
             opened.database.storageMetadata().find("version-two-seed"),
         )
         assertEquals(
-            listOf("MIGRATION"),
+            listOf("MIGRATION", "MIGRATION"),
             runBlocking {
                 opened.database.wellnessRecords().auditEvents().map { it.eventType }
             },
@@ -396,6 +444,8 @@ class EncryptedDatabaseInstrumentedTest {
 
     private fun encryptedRepository(
         database: WellnessDatabase,
+        deletionFinalizer: DeletionFinalizer = TruncateWalDeletionFinalizer,
+        cleanupTimeSource: CleanupTimeSource = SystemCleanupTimeSource,
     ): RoomWellnessRecordRepository<EncryptedTestPayload> =
         RoomWellnessRecordRepository(
             database = database,
@@ -403,6 +453,8 @@ class EncryptedDatabaseInstrumentedTest {
             schemaVersion = encryptedSchemaVersion,
             codec = EncryptedTestPayloadCodec,
             validator = encryptedValidator,
+            deletionFinalizer = deletionFinalizer,
+            cleanupTimeSource = cleanupTimeSource,
         )
 
     private fun encryptedCommand(value: String): CreateRecordCommand<EncryptedTestPayload> =

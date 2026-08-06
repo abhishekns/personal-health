@@ -132,20 +132,24 @@ created and last-modified instants for every record.
 - **Evidence:** Property and localization tests.
 
 ### PH-FOUND-003: Provenance
-The app shall identify each record as manual, Health Connect, restored, or
-calculated and preserve the available source details without presenting source as
-clinical validity.
+The app shall identify each record's original source as manual, Health Connect, or
+calculated; preserve its ordered acquisition history, including backup restores;
+and preserve the available source details without presenting source as clinical
+validity.
 
-- **Inputs/validation:** Source type; source application/device when supplied;
-  external record identifier and version when supplied; acquisition time; original
-  unit/value representation; transformation identifiers.
+- **Inputs/validation:** Original source type; source application/device when
+  supplied; external record identifier and version when supplied; ordered
+  acquisition events with method and time; original unit/value representation;
+  transformation identifiers.
 - **Main flow:** Display a plain-language source summary from every record detail
   view.
 - **Failure flow:** Mark unavailable fields as unknown; never fabricate source
   details.
 - **Output/audit:** Provenance changes are versioned with the record.
-- **Acceptance:** Every stored record has a source type; imported/restored records
-  retain their supplied identifiers; UI and export expose the same provenance.
+- **Acceptance:** Every stored record has an original source type and at least one
+  acquisition event; restore appends a restore acquisition event without changing
+  the original source or supplied identifiers; UI and export expose the same
+  provenance, and backup/restore preserves the complete chain.
 - **Evidence:** DAO, UI, and export contract tests.
 
 ### PH-FOUND-004: Validation without interpretation
@@ -412,8 +416,9 @@ leaving the device.
 | `eventTime` | structured time | Yes | Original time, offset, and precision | Sensitive health metadata |
 | `createdAt` | instant | Yes | Durable first-commit time | Sensitive metadata; immutable |
 | `modifiedAt` | instant | Yes | Latest accepted change time | Sensitive metadata |
-| `sourceType` | enum | Yes | Manual, Health Connect, restored, calculated | Sensitive provenance |
-| `sourceDetails` | object | Conditional | Allow-listed app/device/external IDs and version | Sensitive; no source credential |
+| `originType` | enum | Yes | Manual, Health Connect, or calculated original source | Sensitive provenance |
+| `sourceDetails` | object | Conditional | Allow-listed original app/device/external IDs and version | Sensitive; no source credential |
+| `acquisitionHistory` | array | Yes | Ordered method/time events, including each backup restore | Sensitive provenance |
 | `originalRepresentation` | object | Conditional | Original supplied value/unit when transformed | Health data; encrypted |
 | `transformations` | array | No | Ordered transformation ID/version and time | Sensitive provenance |
 | `payload` | typed object | Yes | Domain fields validated by record type/version | Health data; encrypted |

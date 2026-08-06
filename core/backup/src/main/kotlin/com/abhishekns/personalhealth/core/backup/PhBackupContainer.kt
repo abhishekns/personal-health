@@ -1,14 +1,18 @@
 package com.abhishekns.personalhealth.core.backup
 
+import org.bouncycastle.crypto.InvalidCipherTextException
+import org.bouncycastle.crypto.engines.AESEngine
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
+import org.bouncycastle.crypto.modes.GCMBlockCipher
+import org.bouncycastle.crypto.params.AEADParameters
 import org.bouncycastle.crypto.params.Argon2Parameters
+import org.bouncycastle.crypto.params.KeyParameter
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.GeneralSecurityException
 import java.security.SecureRandom
-import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -143,8 +147,9 @@ internal class PhBackupContainer internal constructor(
         input: InputStream,
         actualLength: Long,
         passphrase: CharArray,
+        output: OutputStream,
         expectedParameters: Argon2idParameters? = null,
-    ): ByteArray {
+    ): Long {
         require(actualLength in HEADER_LENGTH.toLong()..limits.maximumContainerBytes) {
             "Container length is outside bounds"
         }
@@ -159,33 +164,53 @@ internal class PhBackupContainer internal constructor(
         require(decoded.ciphertextLength == actualLength - HEADER_LENGTH) {
             "Ciphertext length mismatch"
         }
-        val ciphertext = input.readExactly(decoded.ciphertextLength.toInt())
-        require(input.read() == -1) { "Appended container bytes" }
         val key = ByteArray(KEY_LENGTH)
+        val buffer = ByteArray(STREAM_BUFFER_BYTES)
+        val plaintextBuffer = ByteArray(STREAM_BUFFER_BYTES + GCM_TAG_BYTES)
         try {
             keyDeriver.derive(passphrase, decoded.salt, decoded.parameters, key)
-            val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
+            val cipher = GCMBlockCipher.newInstance(AESEngine.newInstance())
             cipher.init(
-                Cipher.DECRYPT_MODE,
-                SecretKeySpec(key, "AES"),
-                GCMParameterSpec(GCM_TAG_BITS, decoded.nonce),
+                false,
+                AEADParameters(
+                    KeyParameter(key),
+                    GCM_TAG_BITS,
+                    decoded.nonce,
+                    header,
+                ),
             )
-            cipher.updateAAD(header)
-            val plaintext = try {
-                cipher.doFinal(ciphertext)
-            } catch (badTag: AEADBadTagException) {
-                throw BackupAuthenticationException(badTag)
-            } catch (security: GeneralSecurityException) {
-                throw BackupAuthenticationException(security)
+            var remaining = decoded.ciphertextLength
+            var plaintextLength = 0L
+            while (remaining > 0) {
+                val requested = minOf(buffer.size.toLong(), remaining).toInt()
+                val count = input.read(buffer, 0, requested)
+                require(count >= 0) { "Truncated container" }
+                if (count == 0) continue
+                remaining -= count
+                val produced = cipher.processBytes(buffer, 0, count, plaintextBuffer, 0)
+                if (produced > 0) {
+                    output.write(plaintextBuffer, 0, produced)
+                    plaintextBuffer.fill(0, 0, produced)
+                    plaintextLength += produced
+                }
             }
-            require(plaintext.size.toLong() == decoded.ciphertextLength - GCM_TAG_BYTES) {
+            require(input.read() == -1) { "Appended container bytes" }
+            val finalLength = try {
+                cipher.doFinal(plaintextBuffer, 0)
+            } catch (authentication: InvalidCipherTextException) {
+                throw BackupAuthenticationException(authentication)
+            }
+            output.write(plaintextBuffer, 0, finalLength)
+            plaintextLength += finalLength
+            require(plaintextLength == decoded.ciphertextLength - GCM_TAG_BYTES) {
                 "Plaintext length mismatch"
             }
-            return plaintext
+            return plaintextLength
         } finally {
             key.fill(0)
+            buffer.fill(0)
+            plaintextBuffer.fill(0)
             header.fill(0)
-            ciphertext.fill(0)
             decoded.salt.fill(0)
             decoded.nonce.fill(0)
         }
@@ -299,6 +324,7 @@ internal class PhBackupContainer internal constructor(
         private const val KEY_LENGTH = 32
         private const val GCM_TAG_BYTES = 16
         private const val GCM_TAG_BITS = GCM_TAG_BYTES * 8
+        private const val STREAM_BUFFER_BYTES = 8 * 1024
         private const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"
 
         private fun encodeHeader(

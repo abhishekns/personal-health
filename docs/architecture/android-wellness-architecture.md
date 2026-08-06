@@ -170,11 +170,15 @@ RecordRevision
 2. The app validates and confirms a passphrase.
 3. Android's `ACTION_CREATE_DOCUMENT` lets the user choose a provider and location,
    including their own Google Drive when its provider is installed.
-4. A consistent read transaction streams versioned JSON into a ZIP stream.
-5. The ZIP stream is encrypted and authenticated before reaching the selected URI.
-6. After both streams close, the app reopens the selected URI, verifies the expected
-   container length, authenticates the complete persisted container, and validates
-   its manifest and category counts before reporting success.
+4. A consistent read transaction supplies one category at a time. Versioned JSON is
+   streamed into bounded app-private no-backup staging, then the staged ZIP is
+   streamed to the selected document through authenticated encryption.
+5. After the provider output closes, the app reopens the selected URI, verifies the
+   expected container length, and streams authenticated decryption into separate
+   bounded no-backup staging.
+6. Only after the tag succeeds does the app parse one ZIP entry at a time and
+   validate the header, manifest, category selection, counts, and schemas before
+   reporting success.
 
 ### Restore
 1. `ACTION_OPEN_DOCUMENT` returns a user-selected backup URI.

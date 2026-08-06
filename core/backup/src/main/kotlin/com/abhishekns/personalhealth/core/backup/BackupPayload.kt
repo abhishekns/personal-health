@@ -1,8 +1,12 @@
 package com.abhishekns.personalhealth.core.backup
 
-import java.io.ByteArrayOutputStream
+import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
+import java.security.DigestInputStream
+import java.security.DigestOutputStream
 import java.time.Instant
 import java.nio.file.attribute.FileTime
 import java.time.LocalDate
@@ -10,6 +14,7 @@ import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.util.UUID
 import java.util.zip.CRC32
+import java.util.zip.CheckedOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -26,124 +31,243 @@ data class BackupLimits(
 const val MAXIMUM_BACKUP_CATEGORIES = 64
 const val FIXED_ZIP_ENTRY_COUNT = 3
 
-internal data class PreparedBackupPayload(
-    val entries: List<PayloadEntry>,
+internal class PreparedBackupPayload(
+    private val stagedZip: BackupStagedFile,
     val zipLength: Long,
     val selectedCategories: Map<BackupCategoryId, ExpectedBackupCategory>,
-)
+) {
+    fun openInput(): InputStream = stagedZip.openInput()
+
+    fun delete(): Boolean = stagedZip.delete()
+}
 
 internal data class ExpectedBackupCategory(
     val category: ReleasedBackupCategory,
     val recordCount: Int,
 )
 
-internal data class PayloadEntry(
-    val name: String,
-    val bytes: ByteArray,
-)
-
 internal class BackupPayloadCodec(
     private val limits: BackupLimits,
 ) {
-    fun prepare(
-        snapshots: List<BackupCategorySnapshot>,
+    fun preparation(
+        stagingArea: BackupStagingArea,
         createdAt: Instant,
         appVersion: String,
-    ): PreparedBackupPayload {
-        require(snapshots.size <= MAXIMUM_BACKUP_CATEGORIES) { "Too many selected categories" }
-        val sorted = snapshots.sortedBy { it.category.id.value }
-        require(sorted.map { it.category.id }.toSet().size == sorted.size) {
-            "Duplicate selected category"
+    ): BackupPayloadPreparation = BackupPayloadPreparation(stagingArea, createdAt, appVersion)
+
+    fun write(payload: PreparedBackupPayload, output: OutputStream) {
+        payload.openInput().use { it.copyTo(output, 8 * 1024) }
+    }
+
+    fun verify(
+        plaintext: InputStream,
+        plaintextLength: Long,
+        expectedCategories: Map<BackupCategoryId, ExpectedBackupCategory>,
+    ) {
+        require(plaintextLength in 1..limits.maximumExpandedBytes) {
+            "Expanded payload limit exceeded"
         }
-        sorted.forEach {
-            require(it.records.size <= limits.maximumRecordsPerCategory) {
+        verifyZip(plaintext, expectedCategories)
+    }
+
+    internal inner class BackupPayloadPreparation(
+        private val stagingArea: BackupStagingArea,
+        private val createdAt: Instant,
+        private val appVersion: String,
+    ) : AutoCloseable {
+        private val categories = mutableListOf<StagedCategory>()
+        private var rawEntryBytes =
+            SchemaAssets.manifest.size.toLong() + SchemaAssets.category.size.toLong()
+        private var finished = false
+
+        fun add(snapshot: BackupCategorySnapshot) {
+            check(!finished) { "Backup payload preparation is already finished" }
+            require(categories.size < MAXIMUM_BACKUP_CATEGORIES) {
+                "Too many selected categories"
+            }
+            require(categories.none { it.expected.category.id == snapshot.category.id }) {
+                "Duplicate selected category"
+            }
+            require(snapshot.records.size <= limits.maximumRecordsPerCategory) {
                 "Category record limit exceeded"
+            }
+            val expected = ExpectedBackupCategory(snapshot.category, snapshot.records.size)
+            val root = jsonObject(
+                "category" to snapshot.category.id.value.json(),
+                "records" to jsonArray(snapshot.records),
+                "schemaVersion" to snapshot.category.schemaVersion.value.json(),
+            )
+            verifyCategoryRoot(root, expected)
+            if (snapshot.records.isEmpty()) {
+                categories += StagedCategory(expected, null, 0, 0, null)
+                return
+            }
+
+            val remainingAggregate = limits.maximumExpandedBytes - rawEntryBytes
+            require(remainingAggregate > 0) { "Expanded ZIP size limit exceeded" }
+            val staged = stagingArea.create()
+            var retained = false
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                val crc = CRC32()
+                staged.openOutput().use { fileOutput ->
+                    val bounded = BoundedOutputStream(
+                        fileOutput,
+                        minOf(limits.maximumEntryBytes.toLong(), remainingAggregate),
+                    )
+                    DigestOutputStream(CheckedOutputStream(bounded, crc), digest).use { output ->
+                        CanonicalJson.write(root, output)
+                    }
+                }
+                val size = staged.length()
+                require(size in 1..limits.maximumEntryBytes.toLong()) {
+                    "ZIP entry size limit exceeded"
+                }
+                rawEntryBytes = Math.addExact(rawEntryBytes, size)
+                require(rawEntryBytes <= limits.maximumExpandedBytes) {
+                    "Expanded ZIP size limit exceeded"
+                }
+                categories += StagedCategory(
+                    expected,
+                    staged,
+                    size,
+                    crc.value,
+                    digest.digest().toHex(),
+                )
+                retained = true
+            } finally {
+                if (!retained) require(staged.delete()) {
+                    "Unable to remove failed category staging"
+                }
             }
         }
 
-        val dataEntries = sorted.filter { it.records.isNotEmpty() }.map { snapshot ->
-            val bytes = CanonicalJson.encode(
-                jsonObject(
-                    "category" to snapshot.category.id.value.json(),
-                    "records" to jsonArray(snapshot.records),
-                    "schemaVersion" to snapshot.category.schemaVersion.value.json(),
-                ),
-            )
-            bounded(PayloadEntry("data/${snapshot.category.id.value}.json", bytes))
-        }
-        val byCategory = dataEntries.associateBy { entry ->
-            BackupCategoryId(entry.name.removePrefix("data/").removeSuffix(".json"))
-        }
-        val manifest = CanonicalJson.encode(
-            jsonObject(
+        fun finish(): PreparedBackupPayload {
+            check(!finished) { "Backup payload preparation is already finished" }
+            finished = true
+            require(categories.isNotEmpty()) { "No selected categories" }
+            val sorted = categories.sortedBy { it.expected.category.id.value }
+            val expectedCategories = sorted.associate {
+                it.expected.category.id to it.expected
+            }
+            val manifestRoot = jsonObject(
                 "appVersion" to appVersion.json(),
-                "categories" to jsonArray(sorted.map { snapshot ->
-                    val entry = byCategory[snapshot.category.id]
+                "categories" to jsonArray(sorted.map { staged ->
+                    val id = staged.expected.category.id
                     jsonObject(
-                        "dataFile" to entry?.name.nullableJson(),
-                        "id" to snapshot.category.id.value.json(),
-                        "recordCount" to snapshot.records.size.json(),
-                        "schemaVersion" to snapshot.category.schemaVersion.value.json(),
-                        "sha256" to entry?.bytes?.sha256().nullableJson(),
+                        "dataFile" to staged.file?.let { "data/${id.value}.json" }.nullableJson(),
+                        "id" to id.value.json(),
+                        "recordCount" to staged.expected.recordCount.json(),
+                        "schemaVersion" to staged.expected.category.schemaVersion.value.json(),
+                        "sha256" to staged.sha256.nullableJson(),
                     )
                 }),
                 "containerVersion" to PhBackupContainer.VERSION.json(),
                 "createdAt" to createdAt.toString().json(),
                 "payloadSchemaVersion" to PAYLOAD_SCHEMA_VERSION.json(),
-            ),
-        )
-        val expectedCategories = sorted.associate {
-            it.category.id to ExpectedBackupCategory(
-                category = it.category,
-                recordCount = it.records.size,
             )
+            validateManifest(manifestRoot, expectedCategories)
+            val manifest = bounded(CanonicalJson.encode(manifestRoot))
+            require(
+                Math.addExact(rawEntryBytes, manifest.size.toLong()) <= limits.maximumExpandedBytes,
+            ) {
+                "Expanded ZIP size limit exceeded"
+            }
+            val sources = buildList {
+                add(ByteArrayEntrySource("manifest.json", manifest))
+                add(ByteArrayEntrySource(MANIFEST_SCHEMA_PATH, SchemaAssets.manifest))
+                add(ByteArrayEntrySource(CATEGORY_SCHEMA_PATH, SchemaAssets.category))
+                sorted.filter { it.file != null }.forEach {
+                    add(
+                        FileEntrySource(
+                            "data/${it.expected.category.id.value}.json",
+                            requireNotNull(it.file),
+                            it.size,
+                            it.crc,
+                        ),
+                    )
+                }
+            }
+            require(sources.size <= limits.maximumEntries) { "ZIP entry count limit exceeded" }
+            val zip = stagingArea.create()
+            var retained = false
+            try {
+                zip.openOutput().use { output ->
+                    writeZip(sources, BoundedOutputStream(output, limits.maximumExpandedBytes))
+                }
+                val zipLength = zip.length()
+                require(zipLength in 1..limits.maximumExpandedBytes) {
+                    "ZIP payload limit exceeded"
+                }
+                retained = true
+                return PreparedBackupPayload(zip, zipLength, expectedCategories)
+            } finally {
+                if (!retained) require(zip.delete()) { "Unable to remove failed ZIP staging" }
+            }
         }
-        val entries = buildList {
-            add(bounded(PayloadEntry("manifest.json", manifest)))
-            add(bounded(PayloadEntry(MANIFEST_SCHEMA_PATH, SchemaAssets.manifest)))
-            add(bounded(PayloadEntry(CATEGORY_SCHEMA_PATH, SchemaAssets.category)))
-            addAll(dataEntries)
+
+        override fun close() {
+            var deleted = true
+            categories.mapNotNull { it.file }.forEach {
+                deleted = it.delete() && deleted
+            }
+            categories.clear()
+            require(deleted) { "Unable to remove category staging" }
         }
-        require(entries.size <= limits.maximumEntries) { "ZIP entry count limit exceeded" }
-        verifyDocuments(entries.associate { it.name to it.bytes }, expectedCategories)
-        val counter = CountingOutputStream()
-        writeZip(entries, counter)
-        require(counter.count <= limits.maximumExpandedBytes) { "ZIP payload limit exceeded" }
-        return PreparedBackupPayload(
-            entries = entries,
-            zipLength = counter.count,
-            selectedCategories = expectedCategories,
-        )
     }
 
-    fun write(payload: PreparedBackupPayload, output: OutputStream) {
-        writeZip(payload.entries, output)
-    }
-
-    fun verify(
-        plaintext: ByteArray,
+    private fun verifyZip(
+        plaintext: InputStream,
         expectedCategories: Map<BackupCategoryId, ExpectedBackupCategory>,
     ) {
-        require(plaintext.size.toLong() <= limits.maximumExpandedBytes) {
-            "Expanded payload limit exceeded"
+        val expanded = ExpandedCounter(limits.maximumExpandedBytes, limits.maximumEntries)
+        ZipInputStream(plaintext, Charsets.UTF_8).use { zip ->
+            val manifest = StrictJsonParser(
+                nextEntry(zip, "manifest.json", expanded),
+                limits.json,
+            ).parse().objectValue()
+            zip.closeEntry()
+            val hashes = validateManifest(manifest, expectedCategories)
+            requireContent(
+                nextEntry(zip, MANIFEST_SCHEMA_PATH, expanded),
+                SchemaAssets.manifest,
+                "Manifest schema differs",
+            )
+            zip.closeEntry()
+            requireContent(
+                nextEntry(zip, CATEGORY_SCHEMA_PATH, expanded),
+                SchemaAssets.category,
+                "Category schema differs",
+            )
+            zip.closeEntry()
+            expectedCategories.values
+                .filter { it.recordCount > 0 }
+                .sortedBy { it.category.id.value }
+                .forEach { expected ->
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val input = DigestInputStream(
+                        nextEntry(
+                            zip,
+                            "data/${expected.category.id.value}.json",
+                            expanded,
+                        ),
+                        digest,
+                    )
+                    val root = StrictJsonParser(input, limits.json).parse().objectValue()
+                    verifyCategoryRoot(root, expected)
+                    require(digest.digest().toHex() == hashes.getValue(expected.category.id)) {
+                        "Category checksum mismatch"
+                    }
+                    zip.closeEntry()
+                }
+            require(zip.nextEntry == null) { "Unexpected ZIP entries" }
         }
-        val entries = readZip(plaintext)
-        verifyDocuments(entries, expectedCategories)
     }
 
-    private fun verifyDocuments(
-        entries: Map<String, ByteArray>,
+    private fun validateManifest(
+        manifest: JsonValue.ObjectValue,
         expectedCategories: Map<BackupCategoryId, ExpectedBackupCategory>,
-    ) {
-        require(entries.keys == expectedEntryNames(expectedCategories)) { "Unexpected ZIP entries" }
-        require(entries[MANIFEST_SCHEMA_PATH]!!.contentEquals(SchemaAssets.manifest)) {
-            "Manifest schema differs"
-        }
-        require(entries[CATEGORY_SCHEMA_PATH]!!.contentEquals(SchemaAssets.category)) {
-            "Category schema differs"
-        }
-        val manifest = StrictJsonParser(entries.getValue("manifest.json"), limits.json)
-            .parse().objectValue()
+    ): Map<BackupCategoryId, String?> {
         manifest.requireFields(
             "appVersion",
             "categories",
@@ -164,6 +288,7 @@ internal class BackupPayloadCodec(
             "Manifest category count mismatch"
         }
         val actualCategories = linkedMapOf<BackupCategoryId, Pair<Int, Int>>()
+        val hashes = linkedMapOf<BackupCategoryId, String?>()
         categories.forEach { category ->
             category.requireFields("dataFile", "id", "recordCount", "schemaVersion", "sha256")
             val id = BackupCategoryId(category.string("id"))
@@ -180,24 +305,25 @@ internal class BackupPayloadCodec(
             if (count == 0) {
                 require(category.nullableString("dataFile") == null)
                 require(category.nullableString("sha256") == null)
+                hashes[id] = null
             } else {
                 val expectedPath = "data/${id.value}.json"
                 require(category.string("dataFile") == expectedPath)
-                val data = entries.getValue(expectedPath)
-                require(category.string("sha256") == data.sha256()) { "Category checksum mismatch" }
-                verifyCategoryData(data, expected)
+                val hash = category.string("sha256")
+                require(SHA_256.matches(hash)) { "Invalid category checksum" }
+                hashes[id] = hash
             }
         }
         require(actualCategories.keys == expectedCategories.keys) {
             "Manifest category selection, schema, or count mismatch"
         }
+        return hashes
     }
 
-    private fun verifyCategoryData(
-        bytes: ByteArray,
+    private fun verifyCategoryRoot(
+        root: JsonValue.ObjectValue,
         expected: ExpectedBackupCategory,
     ) {
-        val root = StrictJsonParser(bytes, limits.json).parse().objectValue()
         root.requireFields("category", "records", "schemaVersion")
         require(root.string("category") == expected.category.id.value)
         require(root.int("schemaVersion") == expected.category.schemaVersion.value)
@@ -341,98 +467,181 @@ internal class BackupPayloadCodec(
         }
     }
 
-    private fun readZip(plaintext: ByteArray): Map<String, ByteArray> {
-        val result = linkedMapOf<String, ByteArray>()
-        var total = 0L
-        ZipInputStream(plaintext.inputStream(), Charsets.UTF_8).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                require(!entry.isDirectory && entry.method == ZipEntry.STORED) {
-                    "Unsupported ZIP entry"
-                }
-                require(isAllowedPath(entry.name)) { "ZIP entry is not allowed" }
-                require(result.size < limits.maximumEntries) { "ZIP entry count limit exceeded" }
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val read = zip.read(buffer)
-                    if (read < 0) break
-                    require(output.size() + read <= limits.maximumEntryBytes) {
-                        "ZIP entry size limit exceeded"
-                    }
-                    total += read
-                    require(total <= limits.maximumExpandedBytes) {
-                        "Expanded ZIP size limit exceeded"
-                    }
-                    output.write(buffer, 0, read)
-                }
-                require(result.put(entry.name, output.toByteArray()) == null) {
-                    "Duplicate ZIP entry"
-                }
-                zip.closeEntry()
+    private fun nextEntry(
+        zip: ZipInputStream,
+        expectedName: String,
+        expanded: ExpandedCounter,
+    ): InputStream {
+        val entry = requireNotNull(zip.nextEntry) { "Missing ZIP entry $expectedName" }
+        expanded.startEntry()
+        require(
+            !entry.isDirectory &&
+                entry.method == ZipEntry.STORED &&
+                entry.name == expectedName,
+        ) {
+            "Unexpected ZIP entry"
+        }
+        require(entry.size < 0 || entry.size <= limits.maximumEntryBytes) {
+            "ZIP entry size limit exceeded"
+        }
+        return EntryBoundedInputStream(zip, limits.maximumEntryBytes.toLong(), expanded)
+    }
+
+    private fun requireContent(input: InputStream, expected: ByteArray, message: String) {
+        val buffer = ByteArray(8 * 1024)
+        var offset = 0
+        while (offset < expected.size) {
+            val count = input.read(buffer, 0, minOf(buffer.size, expected.size - offset))
+            require(count >= 0) { message }
+            if (count == 0) continue
+            repeat(count) { index ->
+                require(buffer[index] == expected[offset + index]) { message }
             }
+            offset += count
         }
-        return result
+        require(input.read() == -1) { message }
     }
 
-    private fun expectedEntryNames(
-        categories: Map<BackupCategoryId, ExpectedBackupCategory>,
-    ): Set<String> = buildSet {
-        add("manifest.json")
-        add(MANIFEST_SCHEMA_PATH)
-        add(CATEGORY_SCHEMA_PATH)
-        categories.filterValues { it.recordCount > 0 }.keys.forEach {
-            add("data/${it.value}.json")
-        }
+    private fun bounded(bytes: ByteArray): ByteArray {
+        require(bytes.size <= limits.maximumEntryBytes) { "ZIP entry size limit exceeded" }
+        return bytes
     }
 
-    private fun isAllowedPath(path: String): Boolean =
-        path == "manifest.json" ||
-            path == MANIFEST_SCHEMA_PATH ||
-            path == CATEGORY_SCHEMA_PATH ||
-            (
-                path.startsWith("data/") &&
-                    path.endsWith(".json") &&
-                    runCatching {
-                        BackupCategoryId(path.removePrefix("data/").removeSuffix(".json"))
-                    }.isSuccess
-                )
-
-    private fun bounded(entry: PayloadEntry): PayloadEntry {
-        require(entry.bytes.size <= limits.maximumEntryBytes) { "ZIP entry size limit exceeded" }
-        return entry
-    }
-
-    private fun writeZip(entries: List<PayloadEntry>, output: OutputStream) {
+    private fun writeZip(entries: List<EntrySource>, output: OutputStream) {
         ZipOutputStream(NonClosingOutputStream(output), Charsets.UTF_8).use { zip ->
             entries.forEach { payload ->
-                val crc = CRC32().apply { update(payload.bytes) }
                 val entry = ZipEntry(payload.name).apply {
                     method = ZipEntry.STORED
-                    size = payload.bytes.size.toLong()
+                    size = payload.size
                     compressedSize = size
-                    this.crc = crc.value
+                    this.crc = payload.crc
                     lastModifiedTime = FileTime.fromMillis(ZIP_TIMESTAMP)
                     lastAccessTime = FileTime.fromMillis(ZIP_TIMESTAMP)
                     creationTime = FileTime.fromMillis(ZIP_TIMESTAMP)
                 }
                 zip.putNextEntry(entry)
-                zip.write(payload.bytes)
+                var copied = 0L
+                val buffer = ByteArray(8 * 1024)
+                payload.openInput().use { input ->
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (count == 0) continue
+                        zip.write(buffer, 0, count)
+                        copied += count
+                    }
+                }
+                require(copied == payload.size) { "Staged ZIP entry length changed" }
                 zip.closeEntry()
             }
         }
     }
 
-    private class CountingOutputStream : OutputStream() {
-        var count = 0L
-            private set
+    private sealed interface EntrySource {
+        val name: String
+        val size: Long
+        val crc: Long
+
+        fun openInput(): InputStream
+    }
+
+    private class ByteArrayEntrySource(
+        override val name: String,
+        private val bytes: ByteArray,
+    ) : EntrySource {
+        override val size: Long = bytes.size.toLong()
+        override val crc: Long = CRC32().apply { update(bytes) }.value
+
+        override fun openInput(): InputStream = ByteArrayInputStream(bytes)
+    }
+
+    private class FileEntrySource(
+        override val name: String,
+        private val file: BackupStagedFile,
+        override val size: Long,
+        override val crc: Long,
+    ) : EntrySource {
+        override fun openInput(): InputStream = file.openInput()
+    }
+
+    private data class StagedCategory(
+        val expected: ExpectedBackupCategory,
+        val file: BackupStagedFile?,
+        val size: Long,
+        val crc: Long,
+        val sha256: String?,
+    )
+
+    private class BoundedOutputStream(
+        private val delegate: OutputStream,
+        private val maximumBytes: Long,
+    ) : OutputStream() {
+        private var count = 0L
 
         override fun write(value: Int) {
+            require(count < maximumBytes) { "Expanded ZIP size limit exceeded" }
+            delegate.write(value)
             count++
         }
 
         override fun write(buffer: ByteArray, offset: Int, length: Int) {
+            require(length.toLong() <= maximumBytes - count) {
+                "Expanded ZIP size limit exceeded"
+            }
+            delegate.write(buffer, offset, length)
             count += length
+        }
+
+        override fun flush() = delegate.flush()
+
+        override fun close() = delegate.close()
+    }
+
+    private class ExpandedCounter(
+        private val maximumBytes: Long,
+        private val maximumEntries: Int,
+    ) {
+        private var bytes = 0L
+        private var entries = 0
+
+        fun startEntry() {
+            entries++
+            require(entries <= maximumEntries) {
+                "ZIP entry count limit exceeded"
+            }
+        }
+
+        fun add(count: Int) {
+            bytes += count
+            require(bytes <= maximumBytes) { "Expanded ZIP size limit exceeded" }
+        }
+    }
+
+    private class EntryBoundedInputStream(
+        input: InputStream,
+        private val maximumEntryBytes: Long,
+        private val expanded: ExpandedCounter,
+    ) : FilterInputStream(input) {
+        private var entryBytes = 0L
+
+        override fun read(): Int {
+            val value = super.read()
+            if (value >= 0) record(1)
+            return value
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val count = super.read(buffer, offset, length)
+            if (count > 0) record(count)
+            return count
+        }
+
+        override fun close() = Unit
+
+        private fun record(count: Int) {
+            entryBytes += count
+            require(entryBytes <= maximumEntryBytes) { "ZIP entry size limit exceeded" }
+            expanded.add(count)
         }
     }
 
@@ -447,8 +656,8 @@ internal class BackupPayloadCodec(
         override fun flush() = delegate.flush()
     }
 
-    private fun ByteArray.sha256(): String =
-        MessageDigest.getInstance("SHA-256").digest(this).joinToString("") { "%02x".format(it) }
+    private fun ByteArray.toHex(): String =
+        joinToString("") { "%02x".format(it) }
 
     private fun JsonValue.objectValue(): JsonValue.ObjectValue =
         this as? JsonValue.ObjectValue ?: error("Expected JSON object")
@@ -499,6 +708,7 @@ internal class BackupPayloadCodec(
             "backup-restore",
         )
         val FIELD_PATH = Regex("[a-z][A-Za-z0-9]*(?:\\.[a-z][A-Za-z0-9]*)*")
+        val SHA_256 = Regex("[0-9a-f]{64}")
     }
 }
 

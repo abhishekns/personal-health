@@ -20,9 +20,14 @@ class RoomBackupSnapshotSource(
 
     override suspend fun snapshot(
         selected: Set<BackupCategoryId>,
-    ): List<BackupCategorySnapshot> = database.withTransaction {
-        selected.sortedBy { it.value }.map { category ->
-            requireNotNull(readersByCategory[category]) { "Unknown backup category" }.read()
+        consume: suspend (BackupCategorySnapshot) -> Unit,
+    ) {
+        database.withTransaction {
+            selected.sortedBy { it.value }.forEach { category ->
+                consume(
+                    requireNotNull(readersByCategory[category]) { "Unknown backup category" }.read(),
+                )
+            }
         }
     }
 }

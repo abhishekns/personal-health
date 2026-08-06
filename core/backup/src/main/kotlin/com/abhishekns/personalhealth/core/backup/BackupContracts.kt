@@ -75,7 +75,14 @@ data class BackupCategorySnapshot(
 )
 
 fun interface BackupSnapshotSource {
-    suspend fun snapshot(selected: Set<BackupCategoryId>): List<BackupCategorySnapshot>
+    /**
+     * Supplies one category at a time from a consistent snapshot. Consumers must not retain
+     * category contents after this call returns.
+     */
+    suspend fun snapshot(
+        selected: Set<BackupCategoryId>,
+        consume: suspend (BackupCategorySnapshot) -> Unit,
+    )
 }
 
 data class BackupAuditMetadata(
@@ -111,6 +118,25 @@ interface BackupDocument {
     fun openInput(): InputStream
 
     fun persistedLength(): Long?
+
+    fun delete(): Boolean
+}
+
+interface BackupStagingArea {
+    /**
+     * Removes artifacts left by an interrupted operation before new plaintext is staged.
+     */
+    fun recover()
+
+    fun create(): BackupStagedFile
+}
+
+interface BackupStagedFile {
+    fun openOutput(): OutputStream
+
+    fun openInput(): InputStream
+
+    fun length(): Long
 
     fun delete(): Boolean
 }

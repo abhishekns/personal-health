@@ -1,6 +1,9 @@
 package com.abhishekns.personalhealth.core.backup
 
 import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlin.test.Test
@@ -38,6 +41,26 @@ class PhBackupContainerTest {
             first.copyOfRange(39, PhBackupContainer.HEADER_LENGTH)
                 .contentEquals(second.copyOfRange(39, PhBackupContainer.HEADER_LENGTH)),
         )
+    }
+
+    @Test
+    fun `authenticated readback streams bounded chunks`() {
+        val plaintext = ByteArray(1024 * 1024) { (it % 251).toByte() }
+        val encrypted = encrypt(plaintext, "streaming passphrase".toCharArray())
+        val input = ChunkTrackingInputStream(encrypted.inputStream())
+        val output = ChunkTrackingOutputStream()
+
+        val restoredLength = container().decryptAndAuthenticate(
+            input,
+            encrypted.size.toLong(),
+            "streaming passphrase".toCharArray(),
+            output,
+        )
+
+        assertEquals(plaintext.size.toLong(), restoredLength)
+        assertContentEquals(plaintext, output.toByteArray())
+        assertTrue(input.maximumRequestedBytes <= 8 * 1024)
+        assertTrue(output.maximumWrittenBytes <= 8 * 1024)
     }
     @Test
     fun `wrong passphrase and all persisted tampering fail`() {
@@ -217,6 +240,43 @@ class PhBackupContainerTest {
         BackupLimits(),
     )
 }
+
+private class ChunkTrackingInputStream(input: InputStream) : FilterInputStream(input) {
+    var maximumRequestedBytes = 0
+        private set
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        maximumRequestedBytes = maxOf(maximumRequestedBytes, length)
+        return super.read(buffer, offset, length)
+    }
+}
+
+private class ChunkTrackingOutputStream : OutputStream() {
+    private val output = ByteArrayOutputStream()
+    var maximumWrittenBytes = 0
+        private set
+
+    override fun write(value: Int) {
+        maximumWrittenBytes = maxOf(maximumWrittenBytes, 1)
+        output.write(value)
+    }
+
+    override fun write(buffer: ByteArray, offset: Int, length: Int) {
+        maximumWrittenBytes = maxOf(maximumWrittenBytes, length)
+        output.write(buffer, offset, length)
+    }
+
+    fun toByteArray(): ByteArray = output.toByteArray()
+}
+
+private fun PhBackupContainer.decryptAndAuthenticate(
+    input: java.io.InputStream,
+    actualLength: Long,
+    passphrase: CharArray,
+    expectedParameters: Argon2idParameters? = null,
+): ByteArray = ByteArrayOutputStream().also { output ->
+    decryptAndAuthenticate(input, actualLength, passphrase, output, expectedParameters)
+}.toByteArray()
 
 internal val TEST_PARAMETERS = Argon2idParameters(8, 1, 1)
 internal val TEST_POLICY = KdfPolicy(8, 1, 1)

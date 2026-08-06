@@ -15,7 +15,13 @@ import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import java.nio.file.attribute.FileTime
+import java.nio.file.Files
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -50,6 +56,7 @@ class EncryptedBackupServiceTest {
         assertEquals(setOf(HYDRATION), audits.single().categories)
         assertEquals(2, audits.single().recordCount)
         assertFalse(document.bytes.toString(Charsets.ISO_8859_1).contains("do not persist"))
+        assertFalse(document.deleteCalled)
     }
 
     @Test
@@ -162,6 +169,24 @@ class EncryptedBackupServiceTest {
     }
 
     @Test
+    fun `invalid selection cleans an already-created document and reports cleanup failure`() =
+        runBlocking {
+            val document = FakeDocument(deleteResult = false)
+
+            val result = service().create(
+                emptySet(),
+                secret(),
+                BackupDocumentSelection.Selected(document),
+            )
+
+            val failure = assertIs<BackupResult.Failure>(result)
+            assertIs<BackupFailure.NoCategoriesSelected>(failure.reason)
+            assertTrue(failure.unverifiedArtifactMayRemain)
+            assertTrue(document.deleteCalled)
+            assertEquals(0, document.outputCloseCount)
+        }
+
+    @Test
     fun `creation passphrase has exclusive ownership and consumed bytes are cleared`() =
         runBlocking {
             val caller = "strong passphrase".toCharArray()
@@ -212,6 +237,7 @@ class EncryptedBackupServiceTest {
 
         assertEquals(0, document.outputCloseCount)
         assertEquals(0, document.inputOpenCount)
+        assertTrue(document.deleteCalled)
         assertTrue(audits.isEmpty())
     }
 
@@ -309,17 +335,20 @@ class EncryptedBackupServiceTest {
         val second = codec.prepare(snapshots, createdAt, "0.1.0")
         val firstBytes = ByteArrayOutputStream().also { codec.write(first, it) }.toByteArray()
         val secondBytes = ByteArrayOutputStream().also { codec.write(second, it) }.toByteArray()
+        val entries = readZipEntries(firstBytes)
 
         assertTrue(firstBytes.contentEquals(secondBytes))
         assertEquals(first.zipLength, firstBytes.size.toLong())
         assertEquals(
             "ed0339130cb80d177bcce10ce5d3898381dc93449bedc3c7d12932f2a563b4ea",
-            first.entries.single { it.name == "schema/manifest-v1.schema.json" }.bytes.sha256(),
+            entries.single { it.name == "schema/manifest-v1.schema.json" }.bytes.sha256(),
         )
         assertEquals(
             "57fdc96996f4fc959e044ce39e107192d36df59da81dc49abf0823682184f612",
-            first.entries.single { it.name == "schema/category-v1.schema.json" }.bytes.sha256(),
+            entries.single { it.name == "schema/category-v1.schema.json" }.bytes.sha256(),
         )
+        assertTrue(first.delete())
+        assertTrue(second.delete())
     }
 
     @Test
@@ -330,7 +359,8 @@ class EncryptedBackupServiceTest {
             Instant.parse("2026-08-06T08:00:00Z"),
             "0.1.0",
         )
-        val tamperedEntries = prepared.entries.map { entry ->
+        val preparedBytes = ByteArrayOutputStream().also { codec.write(prepared, it) }.toByteArray()
+        val tamperedEntries = readZipEntries(preparedBytes).map { entry ->
             if (entry.name == "manifest.json") {
                 entry.copy(
                     bytes = entry.bytes.toString(Charsets.UTF_8)
@@ -341,13 +371,12 @@ class EncryptedBackupServiceTest {
                 entry
             }
         }
-        val tampered = ByteArrayOutputStream().also {
-            codec.write(prepared.copy(entries = tamperedEntries), it)
-        }.toByteArray()
+        val tampered = writeStoredZip(tamperedEntries)
 
         assertFailsWith<IllegalArgumentException> {
             codec.verify(tampered, prepared.selectedCategories)
         }
+        assertTrue(prepared.delete())
     }
 
     @Test
@@ -423,6 +452,7 @@ class EncryptedBackupServiceTest {
             assertIs<BackupFailure.Serialization>(assertIs<BackupResult.Failure>(result).reason)
             assertEquals(0, document.outputCloseCount)
             assertEquals(BackupAuditFailureCode.SERIALIZATION, audits.single().failureCode)
+            assertTrue(document.deleteCalled)
 
             val revision = (original.fields.getValue("revisions") as JsonValue.ArrayValue)
                 .values.single() as JsonValue.ObjectValue
@@ -516,6 +546,7 @@ class EncryptedBackupServiceTest {
             )
             val validZip = ByteArrayOutputStream().also { codec.write(prepared, it) }.toByteArray()
             codec.verify(validZip, prepared.selectedCategories)
+            assertTrue(prepared.delete())
         }
 
         val baseline = codec.prepare(
@@ -523,7 +554,9 @@ class EncryptedBackupServiceTest {
             createdAt,
             "0.1.0",
         )
-        val schema = baseline.entries.single { it.name == "schema/category-v1.schema.json" }
+        val baselineBytes = ByteArrayOutputStream().also { codec.write(baseline, it) }.toByteArray()
+        val schema = readZipEntries(baselineBytes)
+            .single { it.name == "schema/category-v1.schema.json" }
             .bytes.toString(Charsets.UTF_8)
         assertTrue(schema.contains("\"minItems\": 1"))
         assertTrue(schema.contains("\"minLength\": 1"))
@@ -547,19 +580,20 @@ class EncryptedBackupServiceTest {
             }
             assertFailsWith<IllegalArgumentException> {
                 codec.verify(
-                    rewriteChangedFields(codec, baseline, fields),
+                    rewriteChangedFields(baselineBytes, fields),
                     baseline.selectedCategories,
                 )
             }
         }
+        assertTrue(baseline.delete())
     }
 
     private fun rewriteChangedFields(
-        codec: BackupPayloadCodec,
-        prepared: PreparedBackupPayload,
+        preparedBytes: ByteArray,
         changedFields: List<String>,
     ): ByteArray {
-        val originalData = prepared.entries.single { it.name == "data/hydration.json" }
+        val entries = readZipEntries(preparedBytes)
+        val originalData = entries.single { it.name == "data/hydration.json" }
         val originalFields = CanonicalJson.encode(jsonArray(listOf("validField".json())))
             .toString(Charsets.UTF_8)
         val replacementFields = CanonicalJson.encode(jsonArray(changedFields.map { it.json() }))
@@ -568,7 +602,7 @@ class EncryptedBackupServiceTest {
             .replace(originalFields, replacementFields)
             .toByteArray()
         require(!changedData.contentEquals(originalData.bytes))
-        val changedEntries = prepared.entries.map { entry ->
+        val changedEntries = entries.map { entry ->
             when (entry.name) {
                 originalData.name -> entry.copy(bytes = changedData)
                 "manifest.json" -> entry.copy(
@@ -579,9 +613,7 @@ class EncryptedBackupServiceTest {
                 else -> entry
             }
         }
-        return ByteArrayOutputStream().also {
-            codec.write(prepared.copy(entries = changedEntries), it)
-        }.toByteArray()
+        return writeStoredZip(changedEntries)
     }
 
     @Test
@@ -592,8 +624,10 @@ class EncryptedBackupServiceTest {
         }
 
         val prepared = codec.prepare(maximum, Instant.parse("2026-08-06T08:00:00Z"), "0.1.0")
+        val bytes = ByteArrayOutputStream().also { codec.write(prepared, it) }.toByteArray()
 
-        assertEquals(FIXED_ZIP_ENTRY_COUNT + MAXIMUM_BACKUP_CATEGORIES, prepared.entries.size)
+        assertEquals(FIXED_ZIP_ENTRY_COUNT + MAXIMUM_BACKUP_CATEGORIES, zipNames(bytes).size)
+        assertTrue(prepared.delete())
         assertFailsWith<IllegalArgumentException> {
             codec.prepare(
                 maximum + snapshot(BackupCategoryId("category-64"), 1),
@@ -638,25 +672,258 @@ class EncryptedBackupServiceTest {
         assertIs<BackupFailure.DocumentWrite>(assertIs<BackupResult.Failure>(result).reason)
         assertEquals(BackupAuditFailureCode.DOCUMENT_WRITE, audits.single().failureCode)
         assertEquals(2, audits.single().recordCount)
+        assertTrue(document.deleteCalled)
     }
+
+    @Test
+    fun `aggregate overflow stops before later category materialization and clears staging`() =
+        runBlocking {
+            val directory = Files.createTempDirectory("backup-overflow").toFile()
+            try {
+                val staging = TrackingFileStagingArea(directory)
+                val limits = BackupLimits(
+                    maximumContainerBytes = 32 * 1024,
+                    maximumExpandedBytes = 17 * 1024,
+                    maximumEntryBytes = 10 * 1024,
+                )
+                val read = mutableListOf<BackupCategoryId>()
+                val snapshots = listOf(HYDRATION, SLEEP, EMPTY).associateWith {
+                    snapshotWithNote(it, "x".repeat(5_000))
+                }
+                val source = BackupSnapshotSource { selected, consume ->
+                    selected.sortedBy { it.value }.forEach { id ->
+                        read += id
+                        consume(requireNotNull(snapshots[id]))
+                    }
+                }
+                val document = FakeDocument()
+
+                val result = service(
+                    stagingArea = staging,
+                    snapshotSource = source,
+                    knownCategories = snapshots.keys,
+                    limits = limits,
+                ).create(
+                    snapshots.keys,
+                    secret(),
+                    BackupDocumentSelection.Selected(document),
+                )
+
+                assertIs<BackupFailure.Serialization>(
+                    assertIs<BackupResult.Failure>(result).reason,
+                )
+                assertTrue(read.size < snapshots.size)
+                assertTrue(document.deleteCalled)
+                assertEquals(0, staging.liveFiles)
+                assertTrue(directory.listFiles().orEmpty().isEmpty())
+            } finally {
+                directory.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `large bounded backup stages files and recovers interrupted artifacts`() = runBlocking {
+        val directory = Files.createTempDirectory("backup-bounded").toFile()
+        try {
+            val staging = TrackingFileStagingArea(directory)
+            staging.create().openOutput().use { it.write("interrupted".toByteArray()) }
+            val limits = BackupLimits(
+                maximumContainerBytes = 128 * 1024,
+                maximumExpandedBytes = 64 * 1024,
+                maximumEntryBytes = 16 * 1024,
+            )
+            val snapshots = listOf(HYDRATION, SLEEP, EMPTY).map {
+                snapshotWithNote(it, "x".repeat(10_000))
+            }
+            val document = FakeDocument()
+
+            val result = service(
+                snapshots = snapshots,
+                stagingArea = staging,
+                knownCategories = snapshots.map { it.category.id }.toSet(),
+                limits = limits,
+            ).create(
+                snapshots.map { it.category.id }.toSet(),
+                secret(),
+                BackupDocumentSelection.Selected(document),
+            )
+
+            assertIs<BackupResult.Success>(result)
+            assertTrue(staging.recoveryCount >= 1)
+            assertTrue(staging.createdCount >= snapshots.size + 3)
+            assertTrue(staging.maximumLiveFiles <= snapshots.size + 1)
+            assertEquals(0, staging.liveFiles)
+            assertTrue(directory.listFiles().orEmpty().isEmpty())
+            assertFalse(document.deleteCalled)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cancellation after document selection cleans provider and staged plaintext`() {
+        val directory = Files.createTempDirectory("backup-cancel").toFile()
+        try {
+            val staging = TrackingFileStagingArea(directory)
+            val document = FakeDocument()
+            val source = BackupSnapshotSource { _, consume ->
+                consume(snapshot(HYDRATION, 1))
+                throw CancellationException("cancelled")
+            }
+
+            assertFailsWith<CancellationException> {
+                runBlocking {
+                    service(
+                        stagingArea = staging,
+                        snapshotSource = source,
+                    ).create(
+                        setOf(HYDRATION),
+                        secret(),
+                        BackupDocumentSelection.Selected(document),
+                    )
+                }
+            }
+
+            assertTrue(document.deleteCalled)
+            assertEquals(0, staging.liveFiles)
+            assertTrue(directory.listFiles().orEmpty().isEmpty())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cleanup failure never replaces cancellation`() {
+        val document = FakeDocument(
+            deleteFailure = IOException("provider refused cleanup"),
+        )
+        val source = BackupSnapshotSource { _, _ ->
+            throw CancellationException("cancelled")
+        }
+
+        val cancellation = assertFailsWith<CancellationException> {
+            runBlocking {
+                service(snapshotSource = source).create(
+                    setOf(HYDRATION),
+                    secret(),
+                    BackupDocumentSelection.Selected(document),
+                )
+            }
+        }
+
+        assertEquals("cancelled", cancellation.message)
+        assertTrue(document.deleteCalled)
+        assertEquals(
+            "Unverified backup artifact could not be removed",
+            cancellation.suppressed.single().message,
+        )
+    }
+
+    @Test
+    fun `KDF and success-audit failures clean the selected document`() = runBlocking {
+        val kdfDocument = FakeDocument()
+        val failingDeriver = KeyDeriver { _, _, _, _ -> throw IOException("KDF unavailable") }
+        val kdfResult = service(
+            container = testContainer(failingDeriver),
+        ).create(
+            setOf(HYDRATION),
+            secret(),
+            BackupDocumentSelection.Selected(kdfDocument),
+        )
+        assertIs<BackupFailure.DocumentWrite>(
+            assertIs<BackupResult.Failure>(kdfResult).reason,
+        )
+        assertTrue(kdfDocument.deleteCalled)
+
+        val auditDocument = FakeDocument()
+        val auditResult = service(
+            auditSink = BackupAuditSink { metadata ->
+                if (metadata.result == BackupAuditResult.SUCCESS) {
+                    throw IOException("audit unavailable")
+                }
+            },
+        ).create(
+            setOf(HYDRATION),
+            secret(),
+            BackupDocumentSelection.Selected(auditDocument),
+        )
+        assertIs<BackupFailure.AuditWrite>(
+            assertIs<BackupResult.Failure>(auditResult).reason,
+        )
+        assertTrue(auditDocument.deleteCalled)
+        assertTrue(auditDocument.bytes.isEmpty())
+    }
+
+    @Test
+    fun `readback failure removes all staged files`() = runBlocking {
+        val directory = Files.createTempDirectory("backup-readback").toFile()
+        try {
+            val staging = TrackingFileStagingArea(directory)
+            val document = FakeDocument(readFailure = IOException("offline"))
+
+            val result = service(stagingArea = staging).create(
+                setOf(HYDRATION),
+                secret(),
+                BackupDocumentSelection.Selected(document),
+            )
+
+            assertIs<BackupFailure.PersistedDocumentUnreadable>(
+                assertIs<BackupResult.Failure>(result).reason,
+            )
+            assertEquals(0, staging.liveFiles)
+            assertTrue(directory.listFiles().orEmpty().isEmpty())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    private fun BackupPayloadCodec.prepare(
+        snapshots: List<BackupCategorySnapshot>,
+        createdAt: Instant,
+        appVersion: String,
+    ): PreparedBackupPayload {
+        val preparation = preparation(InMemoryBackupStagingArea(), createdAt, appVersion)
+        var payload: PreparedBackupPayload? = null
+        return try {
+            snapshots.forEach(preparation::add)
+            preparation.finish().also { payload = it }
+        } finally {
+            try {
+                preparation.close()
+            } catch (failure: Exception) {
+                payload?.delete()
+                throw failure
+            }
+        }
+    }
+
+    private fun BackupPayloadCodec.verify(
+        plaintext: ByteArray,
+        expectedCategories: Map<BackupCategoryId, ExpectedBackupCategory>,
+    ) = verify(plaintext.inputStream(), plaintext.size.toLong(), expectedCategories)
 
     private fun service(
         snapshots: List<BackupCategorySnapshot> = listOf(snapshot(HYDRATION, 2)),
         audits: MutableList<BackupAuditMetadata> = mutableListOf(),
         auditSink: BackupAuditSink = BackupAuditSink { audits += it },
-        container: PhBackupContainer = testContainer(),
+        container: PhBackupContainer? = null,
+        stagingArea: BackupStagingArea = InMemoryBackupStagingArea(),
+        snapshotSource: BackupSnapshotSource? = null,
+        knownCategories: Set<BackupCategoryId> = setOf(HYDRATION, SLEEP, EMPTY),
+        limits: BackupLimits = BackupLimits(),
     ): EncryptedBackupService {
-        val source = BackupSnapshotSource { selected ->
-            snapshots.filter { it.category.id in selected }
+        val source = snapshotSource ?: BackupSnapshotSource { selected, consume ->
+            snapshots.filter { it.category.id in selected }.forEach { consume(it) }
         }
         return EncryptedBackupService(
-            knownCategories = setOf(HYDRATION, SLEEP, EMPTY),
+            knownCategories = knownCategories,
             snapshotSource = source,
             auditSink = auditSink,
             appVersion = "0.1.0",
             clock = Clock.fixed(Instant.parse("2026-08-06T08:00:00Z"), ZoneOffset.UTC),
-            limits = BackupLimits(),
-            container = container,
+            limits = limits,
+            container = container ?: testContainer(limits = limits),
+            stagingArea = stagingArea,
         )
     }
 
@@ -733,6 +1000,28 @@ class EncryptedBackupServiceTest {
             },
         )
 
+    private fun snapshotWithNote(id: BackupCategoryId, note: String): BackupCategorySnapshot {
+        val snapshot = snapshot(id, 1)
+        val record = snapshot.records.single()
+        val revisions = record.fields.getValue("revisions") as JsonValue.ArrayValue
+        val revision = revisions.values.single() as JsonValue.ObjectValue
+        val payload = revision.fields.getValue("payload") as JsonValue.ObjectValue
+        val updatedRevision = JsonValue.ObjectValue(
+            revision.fields + (
+                "payload" to JsonValue.ObjectValue(payload.fields + ("note" to note.json()))
+                ),
+        )
+        return snapshot.copy(
+            records = listOf(
+                JsonValue.ObjectValue(
+                    record.fields + (
+                        "revisions" to JsonValue.ArrayValue(listOf(updatedRevision))
+                        ),
+                ),
+            ),
+        )
+    }
+
     private fun snapshotWithCorrection(changedFields: List<String>): BackupCategorySnapshot {
         val snapshot = snapshot(HYDRATION, 1)
         val record = snapshot.records.single()
@@ -768,12 +1057,13 @@ class EncryptedBackupServiceTest {
 
     private fun testContainer(
         keyDeriver: KeyDeriver = FastTestKeyDeriver,
+        limits: BackupLimits = BackupLimits(),
     ): PhBackupContainer = PhBackupContainer(
         TEST_PARAMETERS,
         TEST_POLICY,
         keyDeriver,
         SecureRandom(),
-        BackupLimits(),
+        limits,
     )
 
     private class RecordingKeyDeriver : KeyDeriver {
@@ -798,6 +1088,39 @@ class EncryptedBackupServiceTest {
         return result
     }
 
+    private fun readZipEntries(bytes: ByteArray): List<TestPayloadEntry> {
+        val result = mutableListOf<TestPayloadEntry>()
+        java.util.zip.ZipInputStream(bytes.inputStream()).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                result += TestPayloadEntry(entry.name, zip.readBytes())
+            }
+        }
+        return result
+    }
+
+    private fun writeStoredZip(entries: List<TestPayloadEntry>): ByteArray =
+        ByteArrayOutputStream().also { output ->
+            ZipOutputStream(output, Charsets.UTF_8).use { zip ->
+                entries.forEach { payload ->
+                    val crc = CRC32().apply { update(payload.bytes) }
+                    zip.putNextEntry(
+                        ZipEntry(payload.name).apply {
+                            method = ZipEntry.STORED
+                            size = payload.bytes.size.toLong()
+                            compressedSize = size
+                            this.crc = crc.value
+                            lastModifiedTime = FileTime.fromMillis(315_532_800_000L)
+                            lastAccessTime = lastModifiedTime
+                            creationTime = lastModifiedTime
+                        },
+                    )
+                    zip.write(payload.bytes)
+                    zip.closeEntry()
+                }
+            }
+        }.toByteArray()
+
     private fun ByteArray.sha256(): String =
         MessageDigest.getInstance("SHA-256").digest(this).joinToString("") { "%02x".format(it) }
 
@@ -809,7 +1132,7 @@ class EncryptedBackupServiceTest {
             containerBytes.size.toLong(),
             "strong passphrase".toCharArray(),
         )
-        val entries = mutableListOf<PayloadEntry>()
+        val entries = mutableListOf<TestPayloadEntry>()
         java.util.zip.ZipInputStream(plaintext.inputStream()).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
@@ -822,15 +1145,10 @@ class EncryptedBackupServiceTest {
                         it
                     }
                 }
-                entries += PayloadEntry(entry.name, bytes)
+                entries += TestPayloadEntry(entry.name, bytes)
             }
         }
-        val rewrittenZip = ByteArrayOutputStream().also {
-            BackupPayloadCodec(BackupLimits()).write(
-                PreparedBackupPayload(entries, 0, emptyMap()),
-                it,
-            )
-        }.toByteArray()
+        val rewrittenZip = writeStoredZip(entries)
         require(rewrittenZip.size == plaintext.size)
         plaintext.fill(0)
         return ByteArrayOutputStream().also { output ->
@@ -866,7 +1184,9 @@ class EncryptedBackupServiceTest {
                     bytes = toByteArray().let {
                         if (truncateOnClose == 0) it else it.copyOf(it.size - truncateOnClose)
                     }
+
                 }
+
             }
         }
 
@@ -886,6 +1206,92 @@ class EncryptedBackupServiceTest {
             deleteFailure?.let { throw it }
             if (deleteResult) bytes = ByteArray(0)
             return deleteResult
+        }
+    }
+
+    private data class TestPayloadEntry(
+        val name: String,
+        val bytes: ByteArray,
+    )
+
+    private class InMemoryBackupStagingArea : BackupStagingArea {
+        private val files = mutableListOf<InMemoryBackupStagedFile>()
+
+        override fun recover() {
+            files.forEach { it.delete() }
+            files.clear()
+        }
+
+        override fun create(): BackupStagedFile =
+            InMemoryBackupStagedFile().also(files::add)
+    }
+
+    private class TrackingFileStagingArea(
+        directory: java.io.File,
+    ) : BackupStagingArea {
+        private val delegate = FileBackupStagingArea(directory)
+        var createdCount = 0
+            private set
+        var recoveryCount = 0
+            private set
+        var liveFiles = 0
+            private set
+        var maximumLiveFiles = 0
+            private set
+
+        override fun recover() {
+            delegate.recover()
+            recoveryCount++
+            liveFiles = 0
+        }
+
+        override fun create(): BackupStagedFile {
+            val staged = delegate.create()
+            createdCount++
+            liveFiles++
+            maximumLiveFiles = maxOf(maximumLiveFiles, liveFiles)
+            return object : BackupStagedFile by staged {
+                private var deleted = false
+
+                override fun delete(): Boolean {
+                    val result = staged.delete()
+                    if (result && !deleted) {
+                        deleted = true
+                        liveFiles--
+                    }
+                    return result
+                }
+            }
+        }
+    }
+
+    private class InMemoryBackupStagedFile : BackupStagedFile {
+        private var bytes = ByteArray(0)
+        private var deleted = false
+
+        override fun openOutput(): OutputStream {
+            check(!deleted)
+            return object : ByteArrayOutputStream() {
+                override fun close() {
+                    super.close()
+                    bytes.fill(0)
+                    bytes = toByteArray()
+                }
+            }
+        }
+
+        override fun openInput(): InputStream {
+            check(!deleted)
+            return ByteArrayInputStream(bytes)
+        }
+
+        override fun length(): Long = bytes.size.toLong()
+
+        override fun delete(): Boolean {
+            bytes.fill(0)
+            bytes = ByteArray(0)
+            deleted = true
+            return true
         }
     }
 
@@ -909,3 +1315,12 @@ private fun recordType(value: String) =
 private fun schemaVersion(value: Int) =
     (com.abhishekns.personalhealth.core.model.SchemaVersion.of(value) as
         com.abhishekns.personalhealth.core.model.ValidationOutcome.Valid).value
+
+private fun PhBackupContainer.decryptAndAuthenticate(
+    input: InputStream,
+    actualLength: Long,
+    passphrase: CharArray,
+    expectedParameters: Argon2idParameters? = null,
+): ByteArray = ByteArrayOutputStream().also { output ->
+    decryptAndAuthenticate(input, actualLength, passphrase, output, expectedParameters)
+}.toByteArray()

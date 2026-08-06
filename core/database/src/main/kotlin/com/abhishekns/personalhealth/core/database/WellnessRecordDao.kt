@@ -27,6 +27,12 @@ internal interface WellnessRecordDao {
     @Insert
     suspend fun insertAuditEvent(event: AuditEventEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putStorageMetadata(metadata: StorageMetadata)
+
+    @Query("SELECT value FROM storage_metadata WHERE name = :name")
+    suspend fun storageMetadataValue(name: String): String?
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun ensureSecureCleanupState(state: SecureCleanupStateEntity): Long
 

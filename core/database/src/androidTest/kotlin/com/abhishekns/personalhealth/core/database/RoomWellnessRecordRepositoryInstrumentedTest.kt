@@ -35,6 +35,8 @@ import com.abhishekns.personalhealth.core.model.SourceText
 import com.abhishekns.personalhealth.core.model.TimePrecision
 import com.abhishekns.personalhealth.core.model.TransformationStep
 import com.abhishekns.personalhealth.core.model.ValidationOutcome
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -509,6 +511,61 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
         )
         assertTrue(repository.hasPendingSecureCleanup())
         assertEquals(1, rowCount("secure_cleanup_state"))
+    }
+
+    @Test
+    fun concurrentDeletesCompletedByOneFinalizerBothReportTruthfulSuccess() = runTest {
+        val firstFinalizerEntered = CompletableDeferred<Unit>()
+        val releaseFirstFinalizer = CompletableDeferred<Unit>()
+        val firstRepository = repository(
+            deletionFinalizer = DeletionFinalizer {
+                firstFinalizerEntered.complete(Unit)
+                releaseFirstFinalizer.await()
+                true
+            },
+        )
+        val secondRepository = repository(deletionFinalizer = DeletionFinalizer { true })
+        val firstRecord = assertIs<CreateRecordResult.Created<TestPayload>>(
+            firstRepository.create(command("first-concurrent-delete")),
+        ).record
+        val secondRecord = assertIs<CreateRecordResult.Created<TestPayload>>(
+            secondRepository.create(command("second-concurrent-delete")),
+        ).record
+
+        val firstDelete = async {
+            firstRepository.permanentlyDelete(
+                DeleteRecordCommand(
+                    firstRecord.recordId,
+                    firstRecord.expectedVersion(),
+                    firstRecord.modifiedAt.plusSeconds(1),
+                ),
+            )
+        }
+        firstFinalizerEntered.await()
+        val secondDelete = secondRepository.permanentlyDelete(
+            DeleteRecordCommand(
+                secondRecord.recordId,
+                secondRecord.expectedVersion(),
+                secondRecord.modifiedAt.plusSeconds(2),
+            ),
+        )
+        releaseFirstFinalizer.complete(Unit)
+
+        assertEquals(DeleteRecordResult.Deleted, secondDelete)
+        assertEquals(DeleteRecordResult.Deleted, firstDelete.await())
+        assertTrue(!firstRepository.hasPendingSecureCleanup())
+        assertNull(firstRepository.read(firstRecord.recordId, includeEnteredInError = true))
+        assertNull(secondRepository.read(secondRecord.recordId, includeEnteredInError = true))
+        val deleteAudits = database.wellnessRecords().auditEvents()
+            .filter { it.eventType == "DELETE" }
+        assertEquals(2, deleteAudits.size)
+        assertTrue(deleteAudits.all { it.result == "SUCCESS" && it.recordId == null })
+        assertEquals(
+            "2",
+            database.storageMetadata()
+                .find("secure_cleanup_completed_generation")
+                ?.value,
+        )
     }
 
     @Test

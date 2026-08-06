@@ -258,7 +258,7 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
     override suspend fun permanentlyDelete(
         command: DeleteRecordCommand,
     ): DeleteRecordResult {
-        val mutationResult = try {
+        val expectedCleanupGeneration = try {
             database.withTransaction {
                 val current = findForMutation(command.recordId)
                     ?: throw MutationAbort.NotFound
@@ -274,32 +274,51 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                 ) {
                     throw MutationAbort.Stale(command.recordId)
                 }
-                dao.ensureSecureCleanupState(SecureCleanupStateEntity())
+                dao.ensureSecureCleanupState(
+                    SecureCleanupStateEntity(
+                        generation = completedSecureCleanupGeneration(),
+                    ),
+                )
                 check(dao.advanceSecureCleanupGeneration() == 1) {
                     "Secure cleanup state could not be marked pending"
                 }
+                dao.pendingSecureCleanupGeneration()
+                    ?: throw CorruptPersistedRecordException(
+                        PersistedRecordCorruption.SECURE_CLEANUP_STATE,
+                    )
             }
-            null
         } catch (_: MutationAbort.NotFound) {
-            DeleteRecordResult.NotFound
-        } catch (abort: MutationAbort.Stale) {
-            DeleteRecordResult.Conflict(PersistenceConflict.StaleRecord(abort.recordId))
-        } catch (error: SQLiteException) {
-            error.rethrowIfProgrammerFault()
-            DeleteRecordResult.Failed(PersistenceFailure.StorageUnavailable)
-        }
-
-        if (mutationResult != null) {
+            val result = DeleteRecordResult.NotFound
             val auditFailure = appendFailureAudit(
                 AuditEventType.DELETE,
                 command.deletedAt,
                 null,
             )
-            return auditFailure?.let { DeleteRecordResult.Failed(it) } ?: mutationResult
+            return auditFailure?.let { DeleteRecordResult.Failed(it) } ?: result
+        } catch (abort: MutationAbort.Stale) {
+            val result = DeleteRecordResult.Conflict(
+                PersistenceConflict.StaleRecord(abort.recordId),
+            )
+            val auditFailure = appendFailureAudit(
+                AuditEventType.DELETE,
+                command.deletedAt,
+                null,
+            )
+            return auditFailure?.let { DeleteRecordResult.Failed(it) } ?: result
+        } catch (error: SQLiteException) {
+            error.rethrowIfProgrammerFault()
+            return DeleteRecordResult.Failed(
+                storageFailureAfterAudit(
+                    AuditEventType.DELETE,
+                    command.deletedAt,
+                    null,
+                ),
+            )
         }
 
         return when (
-            val cleanup = finalizePendingSecureCleanup(
+            val cleanup = finalizeExpectedSecureCleanup(
+                expectedGeneration = expectedCleanupGeneration,
                 completionEventType = AuditEventType.DELETE,
                 occurredAt = command.deletedAt,
             )
@@ -315,10 +334,13 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
         dao.hasPendingSecureCleanup()
 
     override suspend fun retryPendingSecureCleanup(): SecureCleanupResult =
-        finalizePendingSecureCleanup(
-            completionEventType = AuditEventType.SECURE_CLEANUP,
-            occurredAt = cleanupTimeSource.now(),
-        )
+        dao.pendingSecureCleanupGeneration()?.let { generation ->
+            finalizeExpectedSecureCleanup(
+                expectedGeneration = generation,
+                completionEventType = AuditEventType.SECURE_CLEANUP,
+                occurredAt = cleanupTimeSource.now(),
+            )
+        } ?: SecureCleanupResult.NoPendingCleanup
 
     private suspend fun changeStatus(
         command: ChangeRecordStatusCommand,
@@ -423,13 +445,21 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
             PersistenceFailure.AuditUnavailable
         }
 
-    private suspend fun finalizePendingSecureCleanup(
+    private suspend fun finalizeExpectedSecureCleanup(
+        expectedGeneration: Long,
         completionEventType: AuditEventType,
         occurredAt: Instant,
     ): SecureCleanupResult {
-        val generation = dao.pendingSecureCleanupGeneration()
-        if (generation == null) {
-            return SecureCleanupResult.NoPendingCleanup
+        val pendingGeneration = dao.pendingSecureCleanupGeneration()
+        if (pendingGeneration == null) {
+            return if (completedSecureCleanupGeneration() >= expectedGeneration) {
+                appendCleanupSuccessAudit(completionEventType, occurredAt)
+            } else {
+                secureCleanupFailure(completionEventType, occurredAt)
+            }
+        }
+        if (pendingGeneration < expectedGeneration) {
+            return secureCleanupFailure(completionEventType, occurredAt)
         }
         val finalized = try {
             deletionFinalizer.finalizeDeletion(database)
@@ -438,17 +468,30 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
             false
         }
         if (!finalized) {
-            val auditFailure = appendFailureAudit(completionEventType, occurredAt, null)
-            return SecureCleanupResult.Failed(
-                auditFailure ?: PersistenceFailure.SecureDeletionIncomplete,
-            )
+            return secureCleanupFailure(completionEventType, occurredAt)
         }
 
         return try {
             database.withTransaction {
-                if (dao.clearPendingSecureCleanup(generation) != 1) {
+                if (completedSecureCleanupGeneration() >= expectedGeneration) {
+                    insertAudit(
+                        completionEventType,
+                        occurredAt,
+                        AuditResult.SUCCESS,
+                        null,
+                    )
+                    return@withTransaction SecureCleanupResult.Completed
+                }
+                if (dao.clearPendingSecureCleanup(pendingGeneration) != 1) {
                     throw MutationAbort.PendingCleanupChanged
                 }
+                dao.putStorageMetadata(
+                    StorageMetadata(
+                        name = COMPLETED_CLEANUP_GENERATION_KEY,
+                        value = pendingGeneration.toString(),
+                        updatedAtEpochMillis = occurredAt.toEpochMilli(),
+                    ),
+                )
                 insertAudit(
                     completionEventType,
                     occurredAt,
@@ -458,23 +501,48 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                 SecureCleanupResult.Completed
             }
         } catch (_: MutationAbort.PendingCleanupChanged) {
-            val currentGeneration = dao.pendingSecureCleanupGeneration()
-            if (currentGeneration == null) {
-                SecureCleanupResult.Completed
+            if (completedSecureCleanupGeneration() >= expectedGeneration) {
+                appendCleanupSuccessAudit(completionEventType, occurredAt)
             } else {
-                val auditFailure = appendFailureAudit(
-                    completionEventType,
-                    occurredAt,
-                    null,
-                )
-                SecureCleanupResult.Failed(
-                    auditFailure ?: PersistenceFailure.SecureDeletionIncomplete,
-                )
+                secureCleanupFailure(completionEventType, occurredAt)
             }
         } catch (error: SQLiteException) {
             error.rethrowIfProgrammerFault()
             SecureCleanupResult.Failed(PersistenceFailure.AuditUnavailable)
         }
+    }
+
+    private suspend fun appendCleanupSuccessAudit(
+        eventType: AuditEventType,
+        occurredAt: Instant,
+    ): SecureCleanupResult =
+        try {
+            database.withTransaction {
+                insertAudit(eventType, occurredAt, AuditResult.SUCCESS, null)
+            }
+            SecureCleanupResult.Completed
+        } catch (error: SQLiteException) {
+            error.rethrowIfProgrammerFault()
+            SecureCleanupResult.Failed(PersistenceFailure.AuditUnavailable)
+        }
+
+    private suspend fun secureCleanupFailure(
+        eventType: AuditEventType,
+        occurredAt: Instant,
+    ): SecureCleanupResult {
+        val auditFailure = appendFailureAudit(eventType, occurredAt, null)
+        return SecureCleanupResult.Failed(
+            auditFailure ?: PersistenceFailure.SecureDeletionIncomplete,
+        )
+    }
+
+    private suspend fun completedSecureCleanupGeneration(): Long {
+        val value = dao.storageMetadataValue(COMPLETED_CLEANUP_GENERATION_KEY)
+            ?: return 0
+        return value.toLongOrNull()?.takeIf { it >= 0 }
+            ?: throw CorruptPersistedRecordException(
+                PersistedRecordCorruption.SECURE_CLEANUP_STATE,
+            )
     }
 
     private fun requireQueryMatches(query: RecordQuery) {
@@ -563,6 +631,11 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
         ) : MutationAbort()
 
         data object PendingCleanupChanged : MutationAbort()
+    }
+
+    private companion object {
+        const val COMPLETED_CLEANUP_GENERATION_KEY =
+            "secure_cleanup_completed_generation"
     }
 }
 

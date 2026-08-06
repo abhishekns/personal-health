@@ -23,7 +23,9 @@ non-identifying pending-cleanup marker. The repository reports completion only a
 a successful truncating WAL checkpoint and an atomic marker-clear/completion-audit
 transaction. A failed checkpoint leaves the marker durable across restart so startup
 maintenance can call `retryPendingSecureCleanup()` without retaining a deleted record
-identifier or value.
+identifier or value. A numeric completed-generation watermark lets delayed concurrent
+deletions prove that an equal or newer checkpoint already completed without clearing
+newer pending work.
 
 Instrumented coverage checks the pragma, cascade removal, durable retry, WAL
 truncation, and known-seed absence from app-managed encrypted artifacts. Release

@@ -55,6 +55,7 @@ internal enum class PersistedRecordCorruption {
     PROVENANCE,
     CHANGE,
     DOMAIN_STRUCTURE,
+    SECURE_CLEANUP_STATE,
 }
 
 internal class CorruptPersistedRecordException(

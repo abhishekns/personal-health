@@ -39,6 +39,7 @@ internal enum class AuditEventType {
     SECURE_CLEANUP,
     MIGRATION,
     INTEGRITY,
+    BACKUP,
 }
 
 internal enum class AuditResult {

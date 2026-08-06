@@ -6,6 +6,7 @@ import com.abhishekns.personalhealth.core.model.Provenance
 import com.abhishekns.personalhealth.core.model.RecordPayload
 import com.abhishekns.personalhealth.core.model.RecordType
 import com.abhishekns.personalhealth.core.model.RevisionChange
+import com.abhishekns.personalhealth.core.model.RevisionId
 import com.abhishekns.personalhealth.core.model.SchemaVersion
 import com.abhishekns.personalhealth.core.model.ValidationOutcome
 import com.abhishekns.personalhealth.core.model.WellnessRecord
@@ -37,6 +38,12 @@ sealed interface StructuralValidationError {
     data class RevisionCreatedAfterModified(val revisionIndex: Int) : StructuralValidationError
 
     data class RevisionTimeOutOfOrder(val revisionIndex: Int) : StructuralValidationError
+
+    data class DuplicateRevisionIdentity(
+        val revisionIndex: Int,
+        val firstRevisionIndex: Int,
+        val revisionId: RevisionId,
+    ) : StructuralValidationError
 
     data object ModifiedBeforeCreated : StructuralValidationError
 
@@ -90,7 +97,18 @@ class CommonRecordValidator(
     private fun <P : RecordPayload> MutableList<StructuralValidationError>.validateRevisions(
         record: WellnessRecord<P>,
     ) {
+        val revisionIndicesById = mutableMapOf<RevisionId, Int>()
         record.revisions.forEachIndexed { index, revision ->
+            val firstRevisionIndex = revisionIndicesById.putIfAbsent(revision.revisionId, index)
+            if (firstRevisionIndex != null) {
+                add(
+                    StructuralValidationError.DuplicateRevisionIdentity(
+                        revisionIndex = index,
+                        firstRevisionIndex = firstRevisionIndex,
+                        revisionId = revision.revisionId,
+                    ),
+                )
+            }
             if (revision.recordId != record.recordId) {
                 add(StructuralValidationError.RevisionRecordIdMismatch(index))
             }

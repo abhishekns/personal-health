@@ -51,6 +51,10 @@ sealed interface RecordTime {
         ): ValidationOutcome<InstantValue, TimeValidationError> =
             if (precision == TimePrecision.DATE) {
                 ValidationOutcome.Invalid(listOf(TimeValidationError.InvalidPrecision(precision)))
+            } else if (!instant.matches(precision)) {
+                ValidationOutcome.Invalid(
+                    listOf(TimeValidationError.ComponentsExceedPrecision(precision)),
+                )
             } else {
                 ValidationOutcome.Valid(InstantValue(instant, precision))
             }
@@ -62,6 +66,10 @@ sealed interface RecordTime {
         ): ValidationOutcome<OffsetDateTimeValue, TimeValidationError> =
             if (precision == TimePrecision.DATE) {
                 ValidationOutcome.Invalid(listOf(TimeValidationError.InvalidPrecision(precision)))
+            } else if (!localDateTime.matches(precision)) {
+                ValidationOutcome.Invalid(
+                    listOf(TimeValidationError.ComponentsExceedPrecision(precision)),
+                )
             } else {
                 ValidationOutcome.Valid(OffsetDateTimeValue(localDateTime, offset, precision))
             }
@@ -70,4 +78,24 @@ sealed interface RecordTime {
 
 sealed interface TimeValidationError {
     data class InvalidPrecision(val precision: TimePrecision) : TimeValidationError
+
+    data class ComponentsExceedPrecision(val precision: TimePrecision) : TimeValidationError
 }
+
+private fun Instant.matches(precision: TimePrecision): Boolean =
+    when (precision) {
+        TimePrecision.DATE -> false
+        TimePrecision.MINUTE -> Math.floorMod(epochSecond, 60L) == 0L && nano == 0
+        TimePrecision.SECOND -> nano == 0
+        TimePrecision.MILLISECOND -> nano % 1_000_000 == 0
+        TimePrecision.NANOSECOND -> true
+    }
+
+private fun LocalDateTime.matches(precision: TimePrecision): Boolean =
+    when (precision) {
+        TimePrecision.DATE -> false
+        TimePrecision.MINUTE -> second == 0 && nano == 0
+        TimePrecision.SECOND -> nano == 0
+        TimePrecision.MILLISECOND -> nano % 1_000_000 == 0
+        TimePrecision.NANOSECOND -> true
+    }

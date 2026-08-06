@@ -42,6 +42,38 @@ class PHFound004StructuralValidationTest {
     }
 
     @Test
+    fun `PH-FOUND-007 duplicate revision identity is rejected even when self-referential`() {
+        val record = TestFixtures.record()
+        val corrected = assertIs<CorrectionOutcome.Corrected<TestPayload>>(
+            CorrectionPolicy(validator = TestFixtures.validator).correct(
+                record = record,
+                replacement = TestPayload(2),
+                changedFields = setOf(TestFixtures.valueField),
+                correctedAt = record.modifiedAt.plusSeconds(1),
+            ),
+        ).record
+        val duplicate = corrected.copy(
+            revisions = corrected.revisions.mapIndexed { index, revision ->
+                if (index == 1) {
+                    revision.copy(revisionId = corrected.revisions.first().revisionId)
+                } else {
+                    revision
+                }
+            },
+        )
+
+        val result = assertIs<ValidationOutcome.Invalid<StructuralValidationError>>(
+            TestFixtures.validator.validate(duplicate),
+        )
+        val error = assertIs<StructuralValidationError.DuplicateRevisionIdentity>(
+            result.errors.single(),
+        )
+
+        assertTrue(error.firstRevisionIndex == 0 && error.revisionIndex == 1)
+        assertTrue(error.revisionId == corrected.revisions.first().revisionId)
+    }
+
+    @Test
     fun `PH-FOUND-004 one structural defect produces one typed error`() {
         val record = TestFixtures.record()
         val invalid = record.copy(

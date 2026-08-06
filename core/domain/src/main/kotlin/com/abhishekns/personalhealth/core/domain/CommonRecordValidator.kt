@@ -1,0 +1,115 @@
+package com.abhishekns.personalhealth.core.domain
+
+import com.abhishekns.personalhealth.core.model.RecordPayload
+import com.abhishekns.personalhealth.core.model.RecordType
+import com.abhishekns.personalhealth.core.model.RevisionChange
+import com.abhishekns.personalhealth.core.model.SchemaVersion
+import com.abhishekns.personalhealth.core.model.ValidationOutcome
+import com.abhishekns.personalhealth.core.model.WellnessRecord
+
+fun interface RecordSchemaRegistry {
+    fun supports(
+        recordType: RecordType,
+        schemaVersion: SchemaVersion,
+    ): Boolean
+}
+
+sealed interface StructuralValidationError {
+    data class UnsupportedSchema(
+        val recordType: RecordType,
+        val schemaVersion: SchemaVersion,
+    ) : StructuralValidationError
+
+    data object MissingRevision : StructuralValidationError
+
+    data class RevisionRecordIdMismatch(val revisionIndex: Int) : StructuralValidationError
+
+    data class RevisionNumberOutOfOrder(
+        val revisionIndex: Int,
+        val actualNumber: Int,
+    ) : StructuralValidationError
+
+    data class RevisionCreatedBeforeRecord(val revisionIndex: Int) : StructuralValidationError
+
+    data class RevisionCreatedAfterModified(val revisionIndex: Int) : StructuralValidationError
+
+    data class RevisionTimeOutOfOrder(val revisionIndex: Int) : StructuralValidationError
+
+    data object ModifiedBeforeCreated : StructuralValidationError
+
+    data object FirstRevisionNotCreation : StructuralValidationError
+
+    data class CorrectionMetadataMissingFields(val revisionIndex: Int) : StructuralValidationError
+
+    data class CorrectionPreviousRevisionMismatch(val revisionIndex: Int) : StructuralValidationError
+}
+
+class CommonRecordValidator(
+    private val schemas: RecordSchemaRegistry,
+) {
+    fun <P : RecordPayload> validate(
+        record: WellnessRecord<P>,
+    ): ValidationOutcome<WellnessRecord<P>, StructuralValidationError> {
+        val errors = buildList {
+            if (!schemas.supports(record.recordType, record.schemaVersion)) {
+                add(StructuralValidationError.UnsupportedSchema(record.recordType, record.schemaVersion))
+            }
+            if (record.modifiedAt.isBefore(record.createdAt)) {
+                add(StructuralValidationError.ModifiedBeforeCreated)
+            }
+            if (record.revisions.isEmpty()) {
+                add(StructuralValidationError.MissingRevision)
+            } else {
+                validateRevisions(record)
+            }
+        }
+
+        return if (errors.isEmpty()) {
+            ValidationOutcome.Valid(record)
+        } else {
+            ValidationOutcome.Invalid(errors)
+        }
+    }
+
+    private fun <P : RecordPayload> MutableList<StructuralValidationError>.validateRevisions(
+        record: WellnessRecord<P>,
+    ) {
+        record.revisions.forEachIndexed { index, revision ->
+            if (revision.recordId != record.recordId) {
+                add(StructuralValidationError.RevisionRecordIdMismatch(index))
+            }
+            if (revision.number.value != index + 1) {
+                add(StructuralValidationError.RevisionNumberOutOfOrder(index, revision.number.value))
+            }
+            if (revision.createdAt.isBefore(record.createdAt)) {
+                add(StructuralValidationError.RevisionCreatedBeforeRecord(index))
+            }
+            if (revision.createdAt.isAfter(record.modifiedAt)) {
+                add(StructuralValidationError.RevisionCreatedAfterModified(index))
+            }
+            if (index > 0 && !revision.createdAt.isAfter(record.revisions[index - 1].createdAt)) {
+                add(StructuralValidationError.RevisionTimeOutOfOrder(index))
+            }
+
+            when (val change = revision.change) {
+                RevisionChange.Created -> {
+                    if (index != 0) {
+                        add(StructuralValidationError.CorrectionPreviousRevisionMismatch(index))
+                    }
+                }
+
+                is RevisionChange.Correction -> {
+                    if (index == 0) {
+                        add(StructuralValidationError.FirstRevisionNotCreation)
+                    } else if (change.previousRevisionId != record.revisions[index - 1].revisionId) {
+                        add(StructuralValidationError.CorrectionPreviousRevisionMismatch(index))
+                    }
+                    if (change.changedFields.isEmpty()) {
+                        add(StructuralValidationError.CorrectionMetadataMissingFields(index))
+                    }
+                }
+            }
+        }
+
+    }
+}

@@ -132,20 +132,24 @@ created and last-modified instants for every record.
 - **Evidence:** Property and localization tests.
 
 ### PH-FOUND-003: Provenance
-The app shall identify each record as manual, Health Connect, restored, or
-calculated and preserve the available source details without presenting source as
-clinical validity.
+The app shall identify each record's original source as manual, Health Connect, or
+calculated; preserve its ordered acquisition history, including backup restores;
+and preserve the available source details without presenting source as clinical
+validity.
 
-- **Inputs/validation:** Source type; source application/device when supplied;
-  external record identifier and version when supplied; acquisition time; original
-  unit/value representation; transformation identifiers.
+- **Inputs/validation:** Original source type; source application/device when
+  supplied; external record identifier and version when supplied; ordered
+  acquisition events with method and time; original unit/value representation;
+  transformation identifiers.
 - **Main flow:** Display a plain-language source summary from every record detail
   view.
 - **Failure flow:** Mark unavailable fields as unknown; never fabricate source
   details.
 - **Output/audit:** Provenance changes are versioned with the record.
-- **Acceptance:** Every stored record has a source type; imported/restored records
-  retain their supplied identifiers; UI and export expose the same provenance.
+- **Acceptance:** Every stored record has an original source type and at least one
+  acquisition event; restore appends a restore acquisition event without changing
+  the original source or supplied identifiers; UI and export expose the same
+  provenance, and backup/restore preserves the complete chain.
 - **Evidence:** DAO, UI, and export contract tests.
 
 ### PH-FOUND-004: Validation without interpretation
@@ -252,22 +256,26 @@ categories and their required provenance and correction history.
 - **Main flow:** Show category descriptions and record counts; require at least one
   category; validate the passphrase against the approved strength policy; create a
   fresh salt and encryption parameters; stream an authenticated encrypted
-  container to the selected URI; verify finalization before reporting success.
+  container to the selected URI; close it; then reopen the URI, verify the expected
+  container length, authenticate the complete persisted container, and validate
+  its manifest and category counts before reporting success.
 - **Privacy:** The app must not learn or retain cloud-provider credentials. The
   passphrase must not be persisted, logged, included in the file, or copied to the
   clipboard automatically.
 - **Failure flow:** Cancelled picker, unavailable provider, insufficient space,
-  interrupted write, or encryption failure is reported as failure and does not
-  mark a backup complete. The app attempts to remove an incomplete document when
-  provider behavior permits and otherwise warns the user.
+  interrupted write, encryption failure, or inability to reopen or fully verify
+  persisted bytes is reported as failure and does not mark a backup complete. The
+  app attempts to remove an incomplete document when provider behavior permits and
+  otherwise warns the user.
 - **Output/audit:** Completion shows selected categories, record count, timestamp,
   container version, and integrity-verification result, but not the passphrase.
 - **Acceptance:** Unselected categories and global free-text search indexes are
-  absent; identical inputs produce different ciphertext; a modified container does
-  not decrypt; supported cloud document providers work through the system picker
-  without broad storage permission.
-- **Evidence:** Contract, cryptographic test-vector, provider, cancellation,
-  low-space, and privacy tests.
+  absent; identical inputs produce different ciphertext; a modified or truncated
+  persisted container fails readback verification and is not reported as complete;
+  supported cloud document providers work through the system picker without broad
+  storage permission.
+- **Evidence:** Contract, cryptographic test-vector, provider,
+  persisted-truncation/readback, cancellation, low-space, and privacy tests.
 
 ### PH-FOUND-011: Portable JSON payload
 The decrypted backup payload shall use documented, UTF-8, versioned JSON with a
@@ -292,8 +300,9 @@ document, enters its passphrase, passes integrity and schema validation, reviews
 category/count preview, and confirms the selected categories.
 
 - **Main flow:** Decrypt into bounded temporary storage, validate before database
-  mutation, preview categories and counts, calculate conflicts, then restore in
-  atomic batches.
+  mutation, preview categories and counts, calculate conflicts, stage writes in
+  atomic batches, then publish all selected records as one all-or-nothing restore
+  operation.
 - **Conflict flow:** Identical record/version pairs are skipped; differing records
   with the same identity are presented as conflicts and never silently overwrite
   local records. The user can keep local, restore as a separate copy where valid,
@@ -303,9 +312,9 @@ category/count preview, and confirms the selected categories.
   leaves existing records unchanged and yields an actionable error.
 - **Cleanup:** Decrypted temporary data is app-private, never backed up, and removed
   after success, failure, or process recovery.
-- **Acceptance:** Restore cannot mutate data before confirmation; each failure
-  vector preserves the prior database; supported backups round-trip all selected
-  data and histories.
+- **Acceptance:** Restore cannot mutate data before confirmation; cancellation or
+  process death at any staging or publication boundary preserves the prior
+  database; supported backups round-trip all selected data and histories.
 - **Evidence:** Compatibility, conflict, fault-injection, and process-death tests.
 
 ### PH-FOUND-013: Android automatic-backup exclusion
@@ -412,8 +421,9 @@ leaving the device.
 | `eventTime` | structured time | Yes | Original time, offset, and precision | Sensitive health metadata |
 | `createdAt` | instant | Yes | Durable first-commit time | Sensitive metadata; immutable |
 | `modifiedAt` | instant | Yes | Latest accepted change time | Sensitive metadata |
-| `sourceType` | enum | Yes | Manual, Health Connect, restored, calculated | Sensitive provenance |
-| `sourceDetails` | object | Conditional | Allow-listed app/device/external IDs and version | Sensitive; no source credential |
+| `originType` | enum | Yes | Manual, Health Connect, or calculated original source | Sensitive provenance |
+| `sourceDetails` | object | Conditional | Allow-listed original app/device/external IDs and version | Sensitive; no source credential |
+| `acquisitionHistory` | array | Yes | Ordered method/time events, including each backup restore | Sensitive provenance |
 | `originalRepresentation` | object | Conditional | Original supplied value/unit when transformed | Health data; encrypted |
 | `transformations` | array | No | Ordered transformation ID/version and time | Sensitive provenance |
 | `payload` | typed object | Yes | Domain fields validated by record type/version | Health data; encrypted |
@@ -455,7 +465,7 @@ success | recoverable error | terminal error`
 | Hazard | Cause | Mitigation | Verification |
 |---|---|---|---|
 | User acts on wrong trend | Time/source lost or malformed | Preserve time precision and provenance; reject ambiguous conversion | Time and round-trip test vectors |
-| User believes data was saved | Partial write or false success | Atomic transactions and post-finalization success state | Fault injection |
+| User believes data was saved | Partial write or false success | Atomic transactions and authenticated post-write readback | Fault injection |
 | User loses all records | Destructive migration or key replacement | No destructive migration; explicit key recovery state | Migration/key invalidation tests |
 | Sensitive data leaks | Plaintext artifacts, logs, or automatic backup | Authenticated encryption, allow-listed diagnostics, backup exclusion | Artifact and backup tests |
 | Backup omits needed data | Silent serialization or category mismatch | Pre/post counts, authenticated manifest, abort on serialization error | Contract tests |
@@ -473,7 +483,9 @@ approval.
 - A guessed backup passphrase must be made materially expensive by an approved,
   benchmark-tested KDF; attempts must not reveal whether individual records exist.
 - A document provider may fail, stall, truncate, or report misleading capacity;
-  success requires authenticated finalization and count verification.
+  success requires reopening the selected URI, verifying the expected persisted
+  length, authenticating the complete container, and validating its manifest and
+  category counts.
 - A compromised app process is outside complete protection, but non-exportable keys,
   minimal key authorization, no plaintext logging, and bounded temporary data
   reduce impact.

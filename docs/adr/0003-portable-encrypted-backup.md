@@ -61,11 +61,15 @@ memory, 2 iterations, parallelism 1) and must be benchmarked on the approved
 minimum device profile. A fresh cryptographic salt and nonce are required for every
 backup.
 
-Encryption streams directly to the selected provider. On restore, authenticated
-decryption completes into app-private no-backup temporary storage before any ZIP or
-JSON parsing. Restore enforces configured input, expansion, entry, depth, string,
-and record-count limits; validates schema and versions; previews categories and
-conflicts; and only then applies atomic database transactions.
+Encryption streams directly to the selected provider. After closing the output, the
+app reopens the selected URI, verifies the expected container length, authenticates
+the complete persisted container, and validates its manifest and category counts
+before reporting success. Inability to reopen or fully verify the document is a
+failed backup. On restore, authenticated decryption completes into app-private
+no-backup temporary storage before any ZIP or JSON parsing. Restore enforces
+configured input, expansion, entry, depth, string, and record-count limits;
+validates schema and versions; previews categories and conflicts; and only then
+applies atomic database transactions.
 
 The passphrase is never persisted, logged, sent, included in the file, or copied
 automatically. There is no recovery bypass. UI content must explain that losing the
@@ -90,6 +94,8 @@ delete files already saved to Google Drive or another provider.
 - Identical datasets encrypted twice produce different ciphertext.
 - Wrong passphrase, changed header, changed ciphertext, truncation, and appended
   data fail before parsing or database mutation.
+- A provider-side truncated or incomplete write fails authenticated readback and is
+  not reported as a completed backup.
 - Unselected categories and excluded indexes do not appear in decrypted content.
 - Round-trip tests preserve all selected values, time semantics, provenance,
   revisions, and Unicode text without display rounding.

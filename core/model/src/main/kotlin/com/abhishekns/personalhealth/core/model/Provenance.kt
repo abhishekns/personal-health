@@ -2,12 +2,23 @@ package com.abhishekns.personalhealth.core.model
 
 import java.time.Instant
 
-enum class SourceType {
+enum class OriginType {
     MANUAL,
     HEALTH_CONNECT,
-    RESTORED,
     CALCULATED,
 }
+
+enum class AcquisitionMethod {
+    MANUAL_ENTRY,
+    HEALTH_CONNECT_IMPORT,
+    CALCULATION,
+    BACKUP_RESTORE,
+}
+
+data class AcquisitionEvent(
+    val method: AcquisitionMethod,
+    val acquiredAt: Instant,
+)
 
 sealed interface SourceText {
     data object Unknown : SourceText
@@ -49,8 +60,8 @@ data class TransformationStep(
 }
 
 data class Provenance(
-    val sourceType: SourceType,
-    val acquiredAt: Instant,
+    val originType: OriginType,
+    val acquisitionHistory: List<AcquisitionEvent>,
     val details: SourceDetails = SourceDetails(),
     val originalRepresentation: OriginalRepresentation? = null,
     val transformations: List<TransformationStep> = emptyList(),

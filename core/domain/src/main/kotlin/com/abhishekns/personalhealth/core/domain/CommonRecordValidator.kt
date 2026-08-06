@@ -1,5 +1,8 @@
 package com.abhishekns.personalhealth.core.domain
 
+import com.abhishekns.personalhealth.core.model.AcquisitionMethod
+import com.abhishekns.personalhealth.core.model.OriginType
+import com.abhishekns.personalhealth.core.model.Provenance
 import com.abhishekns.personalhealth.core.model.RecordPayload
 import com.abhishekns.personalhealth.core.model.RecordType
 import com.abhishekns.personalhealth.core.model.RevisionChange
@@ -42,6 +45,19 @@ sealed interface StructuralValidationError {
     data class CorrectionMetadataMissingFields(val revisionIndex: Int) : StructuralValidationError
 
     data class CorrectionPreviousRevisionMismatch(val revisionIndex: Int) : StructuralValidationError
+
+    data class MissingAcquisitionHistory(val revisionIndex: Int) : StructuralValidationError
+
+    data class OriginAcquisitionMismatch(
+        val revisionIndex: Int,
+        val originType: OriginType,
+        val firstAcquisitionMethod: AcquisitionMethod,
+    ) : StructuralValidationError
+
+    data class AcquisitionTimeOutOfOrder(
+        val revisionIndex: Int,
+        val acquisitionIndex: Int,
+    ) : StructuralValidationError
 }
 
 class CommonRecordValidator(
@@ -90,6 +106,7 @@ class CommonRecordValidator(
             if (index > 0 && !revision.createdAt.isAfter(record.revisions[index - 1].createdAt)) {
                 add(StructuralValidationError.RevisionTimeOutOfOrder(index))
             }
+            validateProvenance(index, revision.provenance)
 
             when (val change = revision.change) {
                 RevisionChange.Created -> {
@@ -110,6 +127,42 @@ class CommonRecordValidator(
                 }
             }
         }
+    }
 
+    private fun MutableList<StructuralValidationError>.validateProvenance(
+        revisionIndex: Int,
+        provenance: Provenance,
+    ) {
+        if (provenance.acquisitionHistory.isEmpty()) {
+            add(StructuralValidationError.MissingAcquisitionHistory(revisionIndex))
+            return
+        }
+
+        val expectedFirstMethod = when (provenance.originType) {
+            OriginType.MANUAL -> AcquisitionMethod.MANUAL_ENTRY
+            OriginType.HEALTH_CONNECT -> AcquisitionMethod.HEALTH_CONNECT_IMPORT
+            OriginType.CALCULATED -> AcquisitionMethod.CALCULATION
+        }
+        val firstMethod = provenance.acquisitionHistory.first().method
+        if (firstMethod != expectedFirstMethod) {
+            add(
+                StructuralValidationError.OriginAcquisitionMismatch(
+                    revisionIndex = revisionIndex,
+                    originType = provenance.originType,
+                    firstAcquisitionMethod = firstMethod,
+                ),
+            )
+        }
+
+        provenance.acquisitionHistory.zipWithNext().forEachIndexed { index, (previous, next) ->
+            if (next.acquiredAt.isBefore(previous.acquiredAt)) {
+                add(
+                    StructuralValidationError.AcquisitionTimeOutOfOrder(
+                        revisionIndex = revisionIndex,
+                        acquisitionIndex = index + 1,
+                    ),
+                )
+            }
+        }
     }
 }

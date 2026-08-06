@@ -1,12 +1,14 @@
 package com.abhishekns.personalhealth.core.domain
 
+import com.abhishekns.personalhealth.core.model.AcquisitionEvent
+import com.abhishekns.personalhealth.core.model.AcquisitionMethod
 import com.abhishekns.personalhealth.core.model.FieldPath
+import com.abhishekns.personalhealth.core.model.OriginType
 import com.abhishekns.personalhealth.core.model.Provenance
 import com.abhishekns.personalhealth.core.model.RecordPayload
 import com.abhishekns.personalhealth.core.model.RecordTime
 import com.abhishekns.personalhealth.core.model.RecordType
 import com.abhishekns.personalhealth.core.model.SchemaVersion
-import com.abhishekns.personalhealth.core.model.SourceType
 import com.abhishekns.personalhealth.core.model.TimePrecision
 import com.abhishekns.personalhealth.core.model.ValidationOutcome
 import com.abhishekns.personalhealth.core.model.WellnessRecord
@@ -30,7 +32,12 @@ internal object TestFixtures {
             recordType = recordType,
             schemaVersion = schemaVersion,
             eventTime = RecordTime.instant(committedAt, TimePrecision.SECOND).validValue(),
-            provenance = Provenance(SourceType.MANUAL, committedAt),
+            provenance = Provenance(
+                originType = OriginType.MANUAL,
+                acquisitionHistory = listOf(
+                    AcquisitionEvent(AcquisitionMethod.MANUAL_ENTRY, committedAt),
+                ),
+            ),
             payload = payload,
             committedAt = committedAt,
         )

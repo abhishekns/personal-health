@@ -190,6 +190,7 @@ internal object EncryptedDatabaseFactory {
             .openHelperFactory(factory)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .addMigrations(*WellnessDatabase.ALL_MIGRATIONS)
+            .addCallback(WellnessDatabase.SCHEMA_CALLBACK)
             .build()
 
         return try {
@@ -219,6 +220,7 @@ internal object EncryptedDatabaseFactory {
 
         override fun postKey(connection: SQLiteConnection) {
             connection.executeRaw("PRAGMA cipher_log = NONE", null, null)
+            connection.executeRaw("PRAGMA secure_delete = ON", null, null)
         }
     }
 }

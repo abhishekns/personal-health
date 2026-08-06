@@ -1,0 +1,544 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 3,
+    "identityHash": "6b8b09c8e28bf61a36153d735c25b8ea",
+    "entities": [
+      {
+        "tableName": "storage_metadata",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`name` TEXT NOT NULL, `value` TEXT NOT NULL, `updated_at_epoch_millis` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`name`))",
+        "fields": [
+          {
+            "fieldPath": "name",
+            "columnName": "name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "value",
+            "columnName": "value",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "updatedAtEpochMillis",
+            "columnName": "updated_at_epoch_millis",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "name"
+          ]
+        }
+      },
+      {
+        "tableName": "wellness_records",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`record_id` TEXT NOT NULL, `record_type` TEXT NOT NULL, `schema_version` INTEGER NOT NULL, `status` TEXT NOT NULL, `event_time_kind` TEXT NOT NULL, `event_time_value` TEXT NOT NULL, `event_time_offset_seconds` INTEGER, `event_time_precision` TEXT NOT NULL, `created_at` TEXT NOT NULL, `modified_at` TEXT NOT NULL, `current_revision_number` INTEGER NOT NULL, `source_identity_key` TEXT, PRIMARY KEY(`record_id`))",
+        "fields": [
+          {
+            "fieldPath": "recordId",
+            "columnName": "record_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "recordType",
+            "columnName": "record_type",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "schemaVersion",
+            "columnName": "schema_version",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "status",
+            "columnName": "status",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "eventTimeKind",
+            "columnName": "event_time_kind",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "eventTimeValue",
+            "columnName": "event_time_value",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "eventTimeOffsetSeconds",
+            "columnName": "event_time_offset_seconds",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "eventTimePrecision",
+            "columnName": "event_time_precision",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "created_at",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "modifiedAt",
+            "columnName": "modified_at",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "currentRevisionNumber",
+            "columnName": "current_revision_number",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceIdentityKey",
+            "columnName": "source_identity_key",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "record_id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_wellness_records_source_identity_key",
+            "unique": true,
+            "columnNames": [
+              "source_identity_key"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_wellness_records_source_identity_key` ON `${TABLE_NAME}` (`source_identity_key`)"
+          },
+          {
+            "name": "index_wellness_records_record_type_status_created_at",
+            "unique": false,
+            "columnNames": [
+              "record_type",
+              "status",
+              "created_at"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_wellness_records_record_type_status_created_at` ON `${TABLE_NAME}` (`record_type`, `status`, `created_at`)"
+          }
+        ]
+      },
+      {
+        "tableName": "record_revisions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`revision_id` TEXT NOT NULL, `record_id` TEXT NOT NULL, `revision_number` INTEGER NOT NULL, `payload_bytes` BLOB NOT NULL, `created_at` TEXT NOT NULL, `change_kind` TEXT NOT NULL, `previous_revision_id` TEXT, `change_reason` TEXT, `origin_type` TEXT NOT NULL, `source_application` TEXT, `source_device` TEXT, `external_record_id` TEXT, `external_version` TEXT, `original_value` TEXT, `original_unit` TEXT, PRIMARY KEY(`revision_id`), FOREIGN KEY(`record_id`) REFERENCES `wellness_records`(`record_id`) ON UPDATE NO ACTION ON DELETE CASCADE , FOREIGN KEY(`previous_revision_id`) REFERENCES `record_revisions`(`revision_id`) ON UPDATE NO ACTION ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED)",
+        "fields": [
+          {
+            "fieldPath": "revisionId",
+            "columnName": "revision_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "recordId",
+            "columnName": "record_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "revisionNumber",
+            "columnName": "revision_number",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "payloadBytes",
+            "columnName": "payload_bytes",
+            "affinity": "BLOB",
+            "notNull": true
+          },
+          {
+            "fieldPath": "createdAt",
+            "columnName": "created_at",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "changeKind",
+            "columnName": "change_kind",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "previousRevisionId",
+            "columnName": "previous_revision_id",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "changeReason",
+            "columnName": "change_reason",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "originType",
+            "columnName": "origin_type",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceApplication",
+            "columnName": "source_application",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "sourceDevice",
+            "columnName": "source_device",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "externalRecordId",
+            "columnName": "external_record_id",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "externalVersion",
+            "columnName": "external_version",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "originalValue",
+            "columnName": "original_value",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "originalUnit",
+            "columnName": "original_unit",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "revision_id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_record_revisions_record_id_revision_number",
+            "unique": true,
+            "columnNames": [
+              "record_id",
+              "revision_number"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_record_revisions_record_id_revision_number` ON `${TABLE_NAME}` (`record_id`, `revision_number`)"
+          },
+          {
+            "name": "index_record_revisions_previous_revision_id",
+            "unique": false,
+            "columnNames": [
+              "previous_revision_id"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_record_revisions_previous_revision_id` ON `${TABLE_NAME}` (`previous_revision_id`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "wellness_records",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "record_id"
+            ],
+            "referencedColumns": [
+              "record_id"
+            ]
+          },
+          {
+            "table": "record_revisions",
+            "onDelete": "NO ACTION",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "previous_revision_id"
+            ],
+            "referencedColumns": [
+              "revision_id"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "record_acquisitions",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`revision_id` TEXT NOT NULL, `position` INTEGER NOT NULL, `method` TEXT NOT NULL, `acquired_at` TEXT NOT NULL, PRIMARY KEY(`revision_id`, `position`), FOREIGN KEY(`revision_id`) REFERENCES `record_revisions`(`revision_id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "revisionId",
+            "columnName": "revision_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "position",
+            "columnName": "position",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "method",
+            "columnName": "method",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "acquiredAt",
+            "columnName": "acquired_at",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "revision_id",
+            "position"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_record_acquisitions_revision_id",
+            "unique": false,
+            "columnNames": [
+              "revision_id"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_record_acquisitions_revision_id` ON `${TABLE_NAME}` (`revision_id`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "record_revisions",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "revision_id"
+            ],
+            "referencedColumns": [
+              "revision_id"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "record_transformations",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`revision_id` TEXT NOT NULL, `position` INTEGER NOT NULL, `identifier` TEXT NOT NULL, `version` TEXT NOT NULL, `applied_at` TEXT NOT NULL, PRIMARY KEY(`revision_id`, `position`), FOREIGN KEY(`revision_id`) REFERENCES `record_revisions`(`revision_id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "revisionId",
+            "columnName": "revision_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "position",
+            "columnName": "position",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "identifier",
+            "columnName": "identifier",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "version",
+            "columnName": "version",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "appliedAt",
+            "columnName": "applied_at",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "revision_id",
+            "position"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_record_transformations_revision_id",
+            "unique": false,
+            "columnNames": [
+              "revision_id"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_record_transformations_revision_id` ON `${TABLE_NAME}` (`revision_id`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "record_revisions",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "revision_id"
+            ],
+            "referencedColumns": [
+              "revision_id"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "revision_changed_fields",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`revision_id` TEXT NOT NULL, `field_path` TEXT NOT NULL, PRIMARY KEY(`revision_id`, `field_path`), FOREIGN KEY(`revision_id`) REFERENCES `record_revisions`(`revision_id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "fields": [
+          {
+            "fieldPath": "revisionId",
+            "columnName": "revision_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "fieldPath",
+            "columnName": "field_path",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "revision_id",
+            "field_path"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_revision_changed_fields_revision_id",
+            "unique": false,
+            "columnNames": [
+              "revision_id"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_revision_changed_fields_revision_id` ON `${TABLE_NAME}` (`revision_id`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "record_revisions",
+            "onDelete": "CASCADE",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "revision_id"
+            ],
+            "referencedColumns": [
+              "revision_id"
+            ]
+          }
+        ]
+      },
+      {
+        "tableName": "record_audit_events",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`event_id` TEXT NOT NULL, `event_type` TEXT NOT NULL, `occurred_at` TEXT NOT NULL, `result` TEXT NOT NULL, `app_schema_version` INTEGER NOT NULL, `record_id` TEXT, PRIMARY KEY(`event_id`), FOREIGN KEY(`record_id`) REFERENCES `wellness_records`(`record_id`) ON UPDATE NO ACTION ON DELETE SET NULL )",
+        "fields": [
+          {
+            "fieldPath": "eventId",
+            "columnName": "event_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "eventType",
+            "columnName": "event_type",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "occurredAt",
+            "columnName": "occurred_at",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "result",
+            "columnName": "result",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "appSchemaVersion",
+            "columnName": "app_schema_version",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "recordId",
+            "columnName": "record_id",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "event_id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "index_record_audit_events_record_id",
+            "unique": false,
+            "columnNames": [
+              "record_id"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_record_audit_events_record_id` ON `${TABLE_NAME}` (`record_id`)"
+          },
+          {
+            "name": "index_record_audit_events_occurred_at",
+            "unique": false,
+            "columnNames": [
+              "occurred_at"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `index_record_audit_events_occurred_at` ON `${TABLE_NAME}` (`occurred_at`)"
+          }
+        ],
+        "foreignKeys": [
+          {
+            "table": "wellness_records",
+            "onDelete": "SET NULL",
+            "onUpdate": "NO ACTION",
+            "columns": [
+              "record_id"
+            ],
+            "referencedColumns": [
+              "record_id"
+            ]
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '6b8b09c8e28bf61a36153d735c25b8ea')"
+    ]
+  }
+}

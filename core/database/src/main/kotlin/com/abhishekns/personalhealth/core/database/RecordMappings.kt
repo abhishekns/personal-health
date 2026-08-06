@@ -36,6 +36,7 @@ internal enum class AuditEventType {
     CORRECT,
     STATUS_CHANGE,
     DELETE,
+    SECURE_CLEANUP,
     MIGRATION,
     INTEGRITY,
     BACKUP,

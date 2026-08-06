@@ -27,6 +27,18 @@ internal interface WellnessRecordDao {
     @Insert
     suspend fun insertAuditEvent(event: AuditEventEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun ensureSecureCleanupState(state: SecureCleanupStateEntity): Long
+
+    @Query(
+        """
+        UPDATE secure_cleanup_state
+        SET generation = generation + 1
+        WHERE state_key = 1
+        """,
+    )
+    suspend fun advanceSecureCleanupGeneration(): Int
+
     @Transaction
     @Query(
         """
@@ -165,6 +177,27 @@ internal interface WellnessRecordDao {
         """,
     )
     suspend fun sourceIdentityExists(sourceIdentityKey: String): Boolean
+
+    @Query(
+        """
+        SELECT EXISTS(
+            SELECT 1 FROM secure_cleanup_state
+            WHERE state_key = 1
+        )
+        """,
+    )
+    suspend fun hasPendingSecureCleanup(): Boolean
+
+    @Query("SELECT generation FROM secure_cleanup_state WHERE state_key = 1")
+    suspend fun pendingSecureCleanupGeneration(): Long?
+
+    @Query(
+        """
+        DELETE FROM secure_cleanup_state
+        WHERE state_key = 1 AND generation = :generation
+        """,
+    )
+    suspend fun clearPendingSecureCleanup(generation: Long): Int
 
     @Query("SELECT * FROM record_audit_events ORDER BY occurred_at, event_id")
     suspend fun auditEvents(): List<AuditEventEntity>

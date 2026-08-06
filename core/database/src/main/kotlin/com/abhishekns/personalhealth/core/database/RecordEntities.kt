@@ -212,6 +212,18 @@ internal data class AuditEventEntity(
     val recordId: String?,
 )
 
+@Entity(tableName = "secure_cleanup_state")
+internal data class SecureCleanupStateEntity(
+    @PrimaryKey
+    @ColumnInfo(name = "state_key")
+    val stateKey: Int = SINGLETON_KEY,
+    val generation: Long = 0,
+) {
+    companion object {
+        const val SINGLETON_KEY = 1
+    }
+}
+
 internal data class RevisionAggregate(
     @Embedded
     val revision: RecordRevisionEntity,

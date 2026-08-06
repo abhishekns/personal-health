@@ -17,8 +17,9 @@ import com.abhishekns.personalhealth.core.security.DatabaseKeyMaterial
         TransformationEntity::class,
         ChangedFieldEntity::class,
         AuditEventEntity::class,
+        SecureCleanupStateEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class WellnessDatabase : RoomDatabase() {
@@ -43,7 +44,7 @@ abstract class WellnessDatabase : RoomDatabase() {
     }
 
     companion object {
-        internal const val VERSION = 3
+        internal const val VERSION = 4
 
         internal val SCHEMA_CALLBACK = object : Callback() {
             override fun onCreate(db: SupportSQLiteDatabase) {
@@ -98,7 +99,36 @@ abstract class WellnessDatabase : RoomDatabase() {
             }
         }
 
-        internal val ALL_MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(CREATE_SECURE_CLEANUP_STATE)
+                db.execSQL(
+                    """
+                    INSERT INTO record_audit_events (
+                        event_id,
+                        event_type,
+                        occurred_at,
+                        result,
+                        app_schema_version,
+                        record_id
+                    ) VALUES (
+                        'migration-3-4-' || lower(hex(randomblob(16))),
+                        'MIGRATION',
+                        strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000000Z',
+                        'SUCCESS',
+                        4,
+                        NULL
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
+        internal val ALL_MIGRATIONS = arrayOf(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+        )
 
         private val RECORD_SCHEMA_V3 = arrayOf(
             """
@@ -224,6 +254,15 @@ abstract class WellnessDatabase : RoomDatabase() {
             ON record_audit_events(occurred_at)
             """.trimIndent(),
         )
+
+        private val CREATE_SECURE_CLEANUP_STATE =
+            """
+            CREATE TABLE IF NOT EXISTS secure_cleanup_state (
+                state_key INTEGER NOT NULL,
+                generation INTEGER NOT NULL,
+                PRIMARY KEY(state_key)
+            )
+            """.trimIndent()
 
         private val CREATE_REVISION_ORDER_TRIGGER =
             """

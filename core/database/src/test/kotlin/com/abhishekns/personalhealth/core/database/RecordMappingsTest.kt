@@ -127,6 +127,7 @@ class RecordMappingsTest {
                 "CORRECT",
                 "STATUS_CHANGE",
                 "DELETE",
+                "SECURE_CLEANUP",
                 "MIGRATION",
                 "INTEGRITY",
                 "BACKUP",

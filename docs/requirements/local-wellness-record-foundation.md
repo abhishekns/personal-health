@@ -256,22 +256,26 @@ categories and their required provenance and correction history.
 - **Main flow:** Show category descriptions and record counts; require at least one
   category; validate the passphrase against the approved strength policy; create a
   fresh salt and encryption parameters; stream an authenticated encrypted
-  container to the selected URI; verify finalization before reporting success.
+  container to the selected URI; close it; then reopen the URI, verify the expected
+  container length, authenticate the complete persisted container, and validate
+  its manifest and category counts before reporting success.
 - **Privacy:** The app must not learn or retain cloud-provider credentials. The
   passphrase must not be persisted, logged, included in the file, or copied to the
   clipboard automatically.
 - **Failure flow:** Cancelled picker, unavailable provider, insufficient space,
-  interrupted write, or encryption failure is reported as failure and does not
-  mark a backup complete. The app attempts to remove an incomplete document when
-  provider behavior permits and otherwise warns the user.
+  interrupted write, encryption failure, or inability to reopen or fully verify
+  persisted bytes is reported as failure and does not mark a backup complete. The
+  app attempts to remove an incomplete document when provider behavior permits and
+  otherwise warns the user.
 - **Output/audit:** Completion shows selected categories, record count, timestamp,
   container version, and integrity-verification result, but not the passphrase.
 - **Acceptance:** Unselected categories and global free-text search indexes are
-  absent; identical inputs produce different ciphertext; a modified container does
-  not decrypt; supported cloud document providers work through the system picker
-  without broad storage permission.
-- **Evidence:** Contract, cryptographic test-vector, provider, cancellation,
-  low-space, and privacy tests.
+  absent; identical inputs produce different ciphertext; a modified or truncated
+  persisted container fails readback verification and is not reported as complete;
+  supported cloud document providers work through the system picker without broad
+  storage permission.
+- **Evidence:** Contract, cryptographic test-vector, provider,
+  persisted-truncation/readback, cancellation, low-space, and privacy tests.
 
 ### PH-FOUND-011: Portable JSON payload
 The decrypted backup payload shall use documented, UTF-8, versioned JSON with a
@@ -461,7 +465,7 @@ success | recoverable error | terminal error`
 | Hazard | Cause | Mitigation | Verification |
 |---|---|---|---|
 | User acts on wrong trend | Time/source lost or malformed | Preserve time precision and provenance; reject ambiguous conversion | Time and round-trip test vectors |
-| User believes data was saved | Partial write or false success | Atomic transactions and post-finalization success state | Fault injection |
+| User believes data was saved | Partial write or false success | Atomic transactions and authenticated post-write readback | Fault injection |
 | User loses all records | Destructive migration or key replacement | No destructive migration; explicit key recovery state | Migration/key invalidation tests |
 | Sensitive data leaks | Plaintext artifacts, logs, or automatic backup | Authenticated encryption, allow-listed diagnostics, backup exclusion | Artifact and backup tests |
 | Backup omits needed data | Silent serialization or category mismatch | Pre/post counts, authenticated manifest, abort on serialization error | Contract tests |
@@ -479,7 +483,9 @@ approval.
 - A guessed backup passphrase must be made materially expensive by an approved,
   benchmark-tested KDF; attempts must not reveal whether individual records exist.
 - A document provider may fail, stall, truncate, or report misleading capacity;
-  success requires authenticated finalization and count verification.
+  success requires reopening the selected URI, verifying the expected persisted
+  length, authenticating the complete container, and validating its manifest and
+  category counts.
 - A compromised app process is outside complete protection, but non-exportable keys,
   minimal key authorization, no plaintext logging, and bounded temporary data
   reduce impact.

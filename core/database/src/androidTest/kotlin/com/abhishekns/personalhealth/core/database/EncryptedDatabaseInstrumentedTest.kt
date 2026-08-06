@@ -5,8 +5,23 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.abhishekns.personalhealth.core.data.CreateRecordResult
+import com.abhishekns.personalhealth.core.data.RecordPayloadCodec
+import com.abhishekns.personalhealth.core.domain.CommonRecordValidator
+import com.abhishekns.personalhealth.core.domain.CreateRecordCommand
+import com.abhishekns.personalhealth.core.model.AcquisitionEvent
+import com.abhishekns.personalhealth.core.model.AcquisitionMethod
+import com.abhishekns.personalhealth.core.model.OriginType
+import com.abhishekns.personalhealth.core.model.Provenance
+import com.abhishekns.personalhealth.core.model.RecordPayload
+import com.abhishekns.personalhealth.core.model.RecordTime
+import com.abhishekns.personalhealth.core.model.RecordType
+import com.abhishekns.personalhealth.core.model.SchemaVersion
+import com.abhishekns.personalhealth.core.model.TimePrecision
+import com.abhishekns.personalhealth.core.model.ValidationOutcome
 import com.abhishekns.personalhealth.core.security.AndroidDatabaseKeyManager
 import com.abhishekns.personalhealth.core.security.DatabaseKeyState
+import kotlinx.coroutines.runBlocking
 import net.zetetic.database.Logger
 import net.zetetic.database.NoopTarget
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
@@ -18,6 +33,7 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -58,6 +74,29 @@ class EncryptedDatabaseInstrumentedTest {
         reopened.database.close()
 
         assertArtifactsDoNotContain("seed-value-not-plaintext".toByteArray())
+    }
+
+    @Test
+    fun recordPersistsAcrossEncryptedReopenWithoutPlaintextArtifact() = runBlocking {
+        val payloadSeed = "wellness-payload-not-plaintext"
+        val first = assertIs<EncryptedDatabaseState.Ready>(bootstrap().open())
+        val created = assertIs<CreateRecordResult.Created<EncryptedTestPayload>>(
+            encryptedRepository(first.database).create(encryptedCommand(payloadSeed)),
+        ).record
+        first.database.close()
+
+        val reopened = assertIs<EncryptedDatabaseState.Ready>(bootstrap().open())
+        assertEquals(
+            payloadSeed,
+            encryptedRepository(reopened.database)
+                .read(created.recordId)
+                ?.currentRevision
+                ?.payload
+                ?.value,
+        )
+        reopened.database.close()
+
+        assertArtifactsDoNotContain(payloadSeed.toByteArray())
     }
 
     @Test
@@ -180,6 +219,38 @@ class EncryptedDatabaseInstrumentedTest {
             StorageMetadata("migration-seed", "preserved", 0L),
             opened.database.storageMetadata().find("migration-seed"),
         )
+        assertEquals(
+            listOf("MIGRATION"),
+            runBlocking {
+                opened.database.wellnessRecords().auditEvents().map { it.eventType }
+            },
+        )
+        assertRevisionOrderTriggerExists(opened.database)
+        opened.database.close()
+    }
+
+    @Test
+    fun migrationFromVersionTwoPreservesDataAndProducesVersionThreeSchema() {
+        val manager = AndroidDatabaseKeyManager(context)
+        val firstUse = assertIs<DatabaseKeyState.FirstUse>(manager.acquire())
+        firstUse.material.withBytes { key -> createVersionTwoDatabase(key) }
+        firstUse.material.close()
+
+        val opened = assertIs<EncryptedDatabaseState.Ready>(
+            EncryptedDatabaseBootstrap(context, manager).open(),
+        )
+
+        assertEquals(
+            StorageMetadata("version-two-seed", "preserved", 42L),
+            opened.database.storageMetadata().find("version-two-seed"),
+        )
+        assertEquals(
+            listOf("MIGRATION"),
+            runBlocking {
+                opened.database.wellnessRecords().auditEvents().map { it.eventType }
+            },
+        )
+        assertRevisionOrderTriggerExists(opened.database)
         opened.database.close()
     }
 
@@ -249,6 +320,84 @@ class EncryptedDatabaseInstrumentedTest {
         }
     }
 
+    private fun createVersionTwoDatabase(key: ByteArray) {
+        System.loadLibrary("sqlcipher")
+        Logger.setTarget(NoopTarget())
+        val configuration = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(context.getDatabasePath(DATABASE_NAME).absolutePath)
+            .callback(
+                object : SupportSQLiteOpenHelper.Callback(2) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS storage_metadata (
+                                name TEXT NOT NULL PRIMARY KEY,
+                                value TEXT NOT NULL,
+                                updated_at_epoch_millis INTEGER NOT NULL DEFAULT 0
+                            )
+                            """.trimIndent(),
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO storage_metadata(name, value, updated_at_epoch_millis)
+                            VALUES('version-two-seed', 'preserved', 42)
+                            """.trimIndent(),
+                        )
+                    }
+
+                    override fun onUpgrade(
+                        db: SupportSQLiteDatabase,
+                        oldVersion: Int,
+                        newVersion: Int,
+                    ) = error("Unexpected test database upgrade")
+                },
+            )
+            .build()
+        SupportOpenHelperFactory(key).create(configuration).use {
+            it.writableDatabase
+        }
+    }
+
+    private fun encryptedRepository(
+        database: WellnessDatabase,
+    ): RoomWellnessRecordRepository<EncryptedTestPayload> =
+        RoomWellnessRecordRepository(
+            database = database,
+            recordType = encryptedRecordType,
+            schemaVersion = encryptedSchemaVersion,
+            codec = EncryptedTestPayloadCodec,
+            validator = encryptedValidator,
+        )
+
+    private fun encryptedCommand(value: String): CreateRecordCommand<EncryptedTestPayload> =
+        CreateRecordCommand(
+            recordType = encryptedRecordType,
+            schemaVersion = encryptedSchemaVersion,
+            eventTime = RecordTime.instant(encryptedTime, TimePrecision.SECOND).validValue(),
+            provenance = Provenance(
+                originType = OriginType.MANUAL,
+                acquisitionHistory = listOf(
+                    AcquisitionEvent(AcquisitionMethod.MANUAL_ENTRY, encryptedTime),
+                ),
+            ),
+            payload = EncryptedTestPayload(value),
+            committedAt = encryptedTime,
+        )
+
+    private fun assertRevisionOrderTriggerExists(database: WellnessDatabase) {
+        val count = database.openHelper.readableDatabase.query(
+            """
+            SELECT COUNT(*)
+            FROM sqlite_master
+            WHERE type = 'trigger' AND name = 'enforce_record_revision_order'
+            """.trimIndent(),
+        ).use { cursor ->
+            check(cursor.moveToFirst())
+            cursor.getInt(0)
+        }
+        assertEquals(1, count)
+    }
+
     private fun bootstrap(): EncryptedDatabaseBootstrap =
         EncryptedDatabaseBootstrap(context, AndroidDatabaseKeyManager(context))
 
@@ -287,5 +436,29 @@ class EncryptedDatabaseInstrumentedTest {
     private companion object {
         const val DATABASE_NAME = "personal-health.db"
         const val KEY_ALIAS = "personal-health.database-key-wrapping.v1"
+        val encryptedTime: Instant = Instant.parse("2026-08-06T07:00:00Z")
+        val encryptedRecordType: RecordType =
+            RecordType.parse("foundation.encrypted-test").validValue()
+        val encryptedSchemaVersion: SchemaVersion = SchemaVersion.of(1).validValue()
+        val encryptedValidator = CommonRecordValidator { type, version ->
+            type == encryptedRecordType && version == encryptedSchemaVersion
+        }
     }
+}
+
+private data class EncryptedTestPayload(
+    val value: String,
+) : RecordPayload
+
+private object EncryptedTestPayloadCodec : RecordPayloadCodec<EncryptedTestPayload> {
+    override fun encode(payload: EncryptedTestPayload): ByteArray =
+        payload.value.toByteArray(Charsets.UTF_8)
+
+    override fun decode(bytes: ByteArray): EncryptedTestPayload =
+        EncryptedTestPayload(bytes.toString(Charsets.UTF_8))
+}
+
+private fun <T, E> ValidationOutcome<T, E>.validValue(): T = when (this) {
+    is ValidationOutcome.Valid -> value
+    is ValidationOutcome.Invalid -> error("Expected valid value, got $errors")
 }

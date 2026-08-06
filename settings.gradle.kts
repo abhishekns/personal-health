@@ -19,5 +19,6 @@ rootProject.name = "personal-health"
 include(":app")
 include(":core:model")
 include(":core:domain")
+include(":core:data")
 include(":core:security")
 include(":core:database")

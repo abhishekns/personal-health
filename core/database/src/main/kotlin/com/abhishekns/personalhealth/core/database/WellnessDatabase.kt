@@ -1,5 +1,6 @@
 package com.abhishekns.personalhealth.core.database
 
+import android.database.sqlite.SQLiteException
 import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
@@ -33,12 +34,16 @@ abstract class WellnessDatabase : RoomDatabase() {
     companion object {
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                db.execSQL(
-                    """
-                    ALTER TABLE storage_metadata
-                    ADD COLUMN updated_at_epoch_millis INTEGER NOT NULL DEFAULT 0
-                    """.trimIndent(),
-                )
+                try {
+                    db.execSQL(
+                        """
+                        ALTER TABLE storage_metadata
+                        ADD COLUMN updated_at_epoch_millis INTEGER NOT NULL DEFAULT 0
+                        """.trimIndent(),
+                    )
+                } catch (error: SQLiteException) {
+                    throw MigrationOrSchemaException(error)
+                }
             }
         }
 

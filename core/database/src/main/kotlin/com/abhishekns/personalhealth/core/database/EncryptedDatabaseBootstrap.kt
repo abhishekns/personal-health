@@ -15,6 +15,7 @@ import net.zetetic.database.NoopTarget
 import net.zetetic.database.sqlcipher.SQLiteConnection
 import net.zetetic.database.sqlcipher.SQLiteDatabaseHook
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
+import java.io.File
 
 class EncryptedDatabaseBootstrap(
     context: Context,
@@ -51,6 +52,14 @@ class EncryptedDatabaseBootstrap(
     ): EncryptedDatabaseState {
         var materialRetainedByDatabase = false
         try {
+            val artifactFailure = DatabaseArtifactPolicy.validate(
+                applicationContext.getDatabasePath(EncryptedDatabaseFactory.DATABASE_NAME),
+                initialization,
+            )
+            if (artifactFailure != null) {
+                return EncryptedDatabaseState.RecoveryRequired(artifactFailure)
+            }
+
             val result = material.withBytes { databaseKey ->
                 EncryptedDatabaseFactory.open(applicationContext, databaseKey)
             }
@@ -108,6 +117,10 @@ sealed interface StorageRecoveryReason {
 
     data object DatabaseUnreadable : StorageRecoveryReason
 
+    data object DatabaseMissing : StorageRecoveryReason
+
+    data object UnexpectedDatabaseArtifacts : StorageRecoveryReason
+
     data object MigrationOrSchemaInvalid : StorageRecoveryReason
 
     data object NativeCipherUnavailable : StorageRecoveryReason
@@ -118,8 +131,35 @@ internal data class DatabaseOpenFailure(
     val cause: Throwable,
 )
 
+internal object DatabaseArtifactPolicy {
+    fun validate(
+        databaseFile: File,
+        initialization: DatabaseInitialization,
+    ): StorageRecoveryReason? {
+        val auxiliaryFiles = listOf(
+            File(databaseFile.path + "-wal"),
+            File(databaseFile.path + "-shm"),
+            File(databaseFile.path + "-journal"),
+        )
+        return when (initialization) {
+            DatabaseInitialization.FIRST_USE ->
+                if (databaseFile.exists() || auxiliaryFiles.any(File::exists)) {
+                    StorageRecoveryReason.UnexpectedDatabaseArtifacts
+                } else {
+                    null
+                }
+            DatabaseInitialization.EXISTING ->
+                if (databaseFile.isFile && databaseFile.length() > 0L) {
+                    null
+                } else {
+                    StorageRecoveryReason.DatabaseMissing
+                }
+        }
+    }
+}
+
 internal object EncryptedDatabaseFactory {
-    private const val DATABASE_NAME = "personal-health.db"
+    internal const val DATABASE_NAME = "personal-health.db"
 
     fun open(
         context: Context,
@@ -155,12 +195,7 @@ internal object EncryptedDatabaseFactory {
         return try {
             database.openHelper.writableDatabase
             Result.success(database)
-        } catch (error: SQLiteException) {
-            database.close()
-            Result.failure(
-                DatabaseOpenFailure(StorageRecoveryReason.DatabaseUnreadable, error),
-            )
-        } catch (error: IllegalStateException) {
+        } catch (error: MigrationOrSchemaException) {
             database.close()
             Result.failure(
                 DatabaseOpenFailure(
@@ -168,6 +203,14 @@ internal object EncryptedDatabaseFactory {
                     error,
                 ),
             )
+        } catch (error: SQLiteException) {
+            database.close()
+            Result.failure(
+                DatabaseOpenFailure(StorageRecoveryReason.DatabaseUnreadable, error),
+            )
+        } catch (error: IllegalStateException) {
+            database.close()
+            Result.failure(DatabaseOpenFailure(classifyOpenFailure(error), error))
         }
     }
 
@@ -179,6 +222,18 @@ internal object EncryptedDatabaseFactory {
         }
     }
 }
+
+internal class MigrationOrSchemaException(
+    cause: Throwable,
+) : IllegalStateException("Database migration or schema validation failed", cause)
+
+internal fun classifyOpenFailure(error: RuntimeException): StorageRecoveryReason =
+    when (error) {
+        is MigrationOrSchemaException -> StorageRecoveryReason.MigrationOrSchemaInvalid
+        is SQLiteException -> StorageRecoveryReason.DatabaseUnreadable
+        is IllegalStateException -> StorageRecoveryReason.MigrationOrSchemaInvalid
+        else -> throw error
+    }
 
 internal sealed interface Result<out T, out E> {
     data class Success<T>(val value: T) : Result<T, Nothing>

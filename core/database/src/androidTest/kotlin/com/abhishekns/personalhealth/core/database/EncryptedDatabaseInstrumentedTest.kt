@@ -132,6 +132,40 @@ class EncryptedDatabaseInstrumentedTest {
     }
 
     @Test
+    fun existingKeyWithMissingDatabaseRequiresRecoveryWithoutCreatingDatabase() {
+        val opened = assertIs<EncryptedDatabaseState.Ready>(bootstrap().open())
+        opened.database.storageMetadata().put(
+            StorageMetadata("must-not-disappear", "preserved", 0L),
+        )
+        opened.database.close()
+        assertTrue(context.deleteDatabase(DATABASE_NAME))
+        val databaseFile = context.getDatabasePath(DATABASE_NAME)
+
+        val recovery = assertIs<EncryptedDatabaseState.RecoveryRequired>(
+            bootstrap().open(),
+        )
+
+        assertEquals(StorageRecoveryReason.DatabaseMissing, recovery.reason)
+        kotlin.test.assertFalse(databaseFile.exists())
+    }
+
+    @Test
+    fun existingKeyWithEmptyDatabaseRequiresRecoveryWithoutInitializingIt() {
+        val opened = assertIs<EncryptedDatabaseState.Ready>(bootstrap().open())
+        opened.database.close()
+        assertTrue(context.deleteDatabase(DATABASE_NAME))
+        val databaseFile = context.getDatabasePath(DATABASE_NAME)
+        assertTrue(databaseFile.createNewFile())
+
+        val recovery = assertIs<EncryptedDatabaseState.RecoveryRequired>(
+            bootstrap().open(),
+        )
+
+        assertEquals(StorageRecoveryReason.DatabaseMissing, recovery.reason)
+        assertEquals(0L, databaseFile.length())
+    }
+
+    @Test
     fun migrationPreservesSeededMetadata() {
         val manager = AndroidDatabaseKeyManager(context)
         val firstUse = assertIs<DatabaseKeyState.FirstUse>(manager.acquire())
@@ -149,9 +183,37 @@ class EncryptedDatabaseInstrumentedTest {
         opened.database.close()
     }
 
-    private fun createVersionOneDatabase(key: ByteArray) {
+    @Test
+    fun migrationSqlFailureIsClassifiedAsMigrationOrSchemaInvalid() {
+        val manager = AndroidDatabaseKeyManager(context)
+        val firstUse = assertIs<DatabaseKeyState.FirstUse>(manager.acquire())
+        firstUse.material.withBytes { key ->
+            createVersionOneDatabase(key, includeMigrationTargetColumn = true)
+        }
+        firstUse.material.close()
+
+        val recovery = assertIs<EncryptedDatabaseState.RecoveryRequired>(
+            EncryptedDatabaseBootstrap(context, manager).open(),
+        )
+
+        assertEquals(
+            StorageRecoveryReason.MigrationOrSchemaInvalid,
+            recovery.reason,
+        )
+        assertTrue(context.getDatabasePath(DATABASE_NAME).isFile)
+    }
+
+    private fun createVersionOneDatabase(
+        key: ByteArray,
+        includeMigrationTargetColumn: Boolean = false,
+    ) {
         System.loadLibrary("sqlcipher")
         Logger.setTarget(NoopTarget())
+        val migrationTargetColumn = if (includeMigrationTargetColumn) {
+            ", updated_at_epoch_millis INTEGER NOT NULL DEFAULT 0"
+        } else {
+            ""
+        }
         val configuration = SupportSQLiteOpenHelper.Configuration.builder(context)
             .name(context.getDatabasePath(DATABASE_NAME).absolutePath)
             .callback(
@@ -162,6 +224,7 @@ class EncryptedDatabaseInstrumentedTest {
                             CREATE TABLE IF NOT EXISTS storage_metadata (
                                 name TEXT NOT NULL PRIMARY KEY,
                                 value TEXT NOT NULL
+                                $migrationTargetColumn
                             )
                             """.trimIndent(),
                         )

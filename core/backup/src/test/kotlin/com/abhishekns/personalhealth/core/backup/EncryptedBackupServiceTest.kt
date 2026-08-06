@@ -1,5 +1,9 @@
 package com.abhishekns.personalhealth.core.backup
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -11,6 +15,7 @@ import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -157,6 +162,119 @@ class EncryptedBackupServiceTest {
     }
 
     @Test
+    fun `creation passphrase has exclusive ownership and consumed bytes are cleared`() =
+        runBlocking {
+            val caller = "strong passphrase".toCharArray()
+            val passphrase = MutableBackupPassphrase.forBackupCreation(caller)
+            assertTrue(caller.all { it == '\u0000' })
+            caller.fill('x')
+            val keyDeriver = RecordingKeyDeriver()
+            val document = FakeDocument()
+
+            val result = service(container = testContainer(keyDeriver)).create(
+                setOf(HYDRATION),
+                passphrase,
+                BackupDocumentSelection.Selected(document),
+            )
+
+            assertIs<BackupResult.Success>(result)
+            assertTrue(requireNotNull(keyDeriver.lastPassphrase).all { it == '\u0000' })
+            val verificationSecret = "strong passphrase".toCharArray()
+            val plaintext = try {
+                testContainer().decryptAndAuthenticate(
+                    document.bytes.inputStream(),
+                    document.bytes.size.toLong(),
+                    verificationSecret,
+                )
+            } finally {
+                verificationSecret.fill('\u0000')
+            }
+            assertTrue(plaintext.isNotEmpty())
+            plaintext.fill(0)
+        }
+
+    @Test
+    fun `closed passphrase is rejected before destination access`() {
+        val passphrase = secret()
+        passphrase.close()
+        val document = FakeDocument()
+        val audits = mutableListOf<BackupAuditMetadata>()
+
+        assertFailsWith<IllegalStateException> {
+            runBlocking {
+                service(audits = audits).create(
+                    setOf(HYDRATION),
+                    passphrase,
+                    BackupDocumentSelection.Selected(document),
+                )
+            }
+        }
+
+        assertEquals(0, document.outputCloseCount)
+        assertEquals(0, document.inputOpenCount)
+        assertTrue(audits.isEmpty())
+    }
+
+    @Test
+    fun `consumed passphrase cannot be reused`() = runBlocking {
+        val passphrase = secret()
+        assertIs<BackupResult.Success>(
+            service().create(
+                setOf(HYDRATION),
+                passphrase,
+                BackupDocumentSelection.Selected(FakeDocument()),
+            ),
+        )
+        val secondDocument = FakeDocument()
+
+        assertFailsWith<IllegalStateException> {
+            runBlocking {
+                service().create(
+                    setOf(HYDRATION),
+                    passphrase,
+                    BackupDocumentSelection.Selected(secondDocument),
+                )
+            }
+        }
+
+        assertEquals(0, secondDocument.outputCloseCount)
+        assertEquals(0, secondDocument.inputOpenCount)
+    }
+
+    @Test
+    fun `only one concurrent passphrase consumption succeeds and it zeroizes`() = runBlocking {
+        val passphrase = secret()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val rejected = CompletableDeferred<Throwable>()
+        val successes = AtomicInteger()
+        var consumed: CharArray? = null
+        val attempts = List(2) {
+            async(Dispatchers.Default) {
+                runCatching {
+                    passphrase.consume { secret ->
+                        consumed = secret
+                        entered.complete(Unit)
+                        release.await()
+                    }
+                }.onSuccess {
+                    successes.incrementAndGet()
+                }.onFailure {
+                    rejected.complete(it)
+                }
+            }
+        }
+
+        entered.await()
+        assertIs<IllegalStateException>(rejected.await())
+        release.complete(Unit)
+        attempts.awaitAll()
+
+        assertEquals(1, successes.get())
+        assertTrue(requireNotNull(consumed).all { it == '\u0000' })
+    }
+
+    @Test
     fun `authentication failure appends only metadata failure audit`() = runBlocking {
         val audits = mutableListOf<BackupAuditMetadata>()
         val document = FakeDocument(modifyOnRead = true)
@@ -199,7 +317,7 @@ class EncryptedBackupServiceTest {
             first.entries.single { it.name == "schema/manifest-v1.schema.json" }.bytes.sha256(),
         )
         assertEquals(
-            "8ce6c52d6304ea9effc9c926d1a8e5db15b973097fc3e5bef5623466e259fde4",
+            "57fdc96996f4fc959e044ce39e107192d36df59da81dc49abf0823682184f612",
             first.entries.single { it.name == "schema/category-v1.schema.json" }.bytes.sha256(),
         )
     }
@@ -382,50 +500,88 @@ class EncryptedBackupServiceTest {
     }
 
     @Test
-    fun `changed field path accepts 120 and rejects 121 during creation and readback`() {
+    fun `changed field schema boundaries match creation and readback validation`() {
         val codec = BackupPayloadCodec(BackupLimits())
-        val acceptedPath = "a".repeat(120)
-        val rejectedPath = "a".repeat(121)
-        val accepted = snapshotWithCorrection(acceptedPath)
-        val prepared = codec.prepare(
-            listOf(accepted),
-            Instant.parse("2026-08-06T08:00:00Z"),
-            "0.1.0",
+        val createdAt = Instant.parse("2026-08-06T08:00:00Z")
+        val accepted = listOf(
+            listOf("a"),
+            listOf("a".repeat(120)),
+            listOf("a.b2.cD3"),
         )
-        val validZip = ByteArrayOutputStream().also { codec.write(prepared, it) }.toByteArray()
-        codec.verify(validZip, prepared.selectedCategories)
-
-        assertFailsWith<IllegalArgumentException> {
-            codec.prepare(
-                listOf(snapshotWithCorrection(rejectedPath)),
-                Instant.parse("2026-08-06T08:00:00Z"),
+        accepted.forEach { fields ->
+            val prepared = codec.prepare(
+                listOf(snapshotWithCorrection(fields)),
+                createdAt,
                 "0.1.0",
             )
+            val validZip = ByteArrayOutputStream().also { codec.write(prepared, it) }.toByteArray()
+            codec.verify(validZip, prepared.selectedCategories)
         }
 
+        val baseline = codec.prepare(
+            listOf(snapshotWithCorrection(listOf("validField"))),
+            createdAt,
+            "0.1.0",
+        )
+        val schema = baseline.entries.single { it.name == "schema/category-v1.schema.json" }
+            .bytes.toString(Charsets.UTF_8)
+        assertTrue(schema.contains("\"minItems\": 1"))
+        assertTrue(schema.contains("\"minLength\": 1"))
+        assertTrue(schema.contains("\"maxLength\": 120"))
+        assertTrue(schema.contains("\"pattern\": \"^[a-z][A-Za-z0-9]*"))
+
+        val rejected = listOf(
+            emptyList(),
+            listOf("a".repeat(121)),
+            listOf("A"),
+            listOf("a.B"),
+            listOf("a_underscore"),
+        )
+        rejected.forEach { fields ->
+            assertFailsWith<IllegalArgumentException> {
+                codec.prepare(
+                    listOf(snapshotWithCorrection(fields)),
+                    createdAt,
+                    "0.1.0",
+                )
+            }
+            assertFailsWith<IllegalArgumentException> {
+                codec.verify(
+                    rewriteChangedFields(codec, baseline, fields),
+                    baseline.selectedCategories,
+                )
+            }
+        }
+    }
+
+    private fun rewriteChangedFields(
+        codec: BackupPayloadCodec,
+        prepared: PreparedBackupPayload,
+        changedFields: List<String>,
+    ): ByteArray {
         val originalData = prepared.entries.single { it.name == "data/hydration.json" }
+        val originalFields = CanonicalJson.encode(jsonArray(listOf("validField".json())))
+            .toString(Charsets.UTF_8)
+        val replacementFields = CanonicalJson.encode(jsonArray(changedFields.map { it.json() }))
+            .toString(Charsets.UTF_8)
         val changedData = originalData.bytes.toString(Charsets.UTF_8)
-            .replace(acceptedPath, rejectedPath)
+            .replace(originalFields, replacementFields)
             .toByteArray()
-        val originalChecksum = originalData.bytes.sha256()
-        val changedChecksum = changedData.sha256()
+        require(!changedData.contentEquals(originalData.bytes))
         val changedEntries = prepared.entries.map { entry ->
             when (entry.name) {
                 originalData.name -> entry.copy(bytes = changedData)
                 "manifest.json" -> entry.copy(
                     bytes = entry.bytes.toString(Charsets.UTF_8)
-                        .replace(originalChecksum, changedChecksum)
+                        .replace(originalData.bytes.sha256(), changedData.sha256())
                         .toByteArray(),
                 )
                 else -> entry
             }
         }
-        val changedZip = ByteArrayOutputStream().also {
+        return ByteArrayOutputStream().also {
             codec.write(prepared.copy(entries = changedEntries), it)
         }.toByteArray()
-        assertFailsWith<IllegalArgumentException> {
-            codec.verify(changedZip, prepared.selectedCategories)
-        }
     }
 
     @Test
@@ -488,6 +644,7 @@ class EncryptedBackupServiceTest {
         snapshots: List<BackupCategorySnapshot> = listOf(snapshot(HYDRATION, 2)),
         audits: MutableList<BackupAuditMetadata> = mutableListOf(),
         auditSink: BackupAuditSink = BackupAuditSink { audits += it },
+        container: PhBackupContainer = testContainer(),
     ): EncryptedBackupService {
         val source = BackupSnapshotSource { selected ->
             snapshots.filter { it.category.id in selected }
@@ -499,7 +656,7 @@ class EncryptedBackupServiceTest {
             appVersion = "0.1.0",
             clock = Clock.fixed(Instant.parse("2026-08-06T08:00:00Z"), ZoneOffset.UTC),
             limits = BackupLimits(),
-            container = testContainer(),
+            container = container,
         )
     }
 
@@ -576,14 +733,14 @@ class EncryptedBackupServiceTest {
             },
         )
 
-    private fun snapshotWithCorrection(changedField: String): BackupCategorySnapshot {
+    private fun snapshotWithCorrection(changedFields: List<String>): BackupCategorySnapshot {
         val snapshot = snapshot(HYDRATION, 1)
         val record = snapshot.records.single()
         val firstRevision = (record.fields.getValue("revisions") as JsonValue.ArrayValue)
             .values.single() as JsonValue.ObjectValue
         val correction = jsonObject(
             "change" to jsonObject(
-                "changedFields" to jsonArray(listOf(changedField.json())),
+                "changedFields" to jsonArray(changedFields.map { it.json() }),
                 "kind" to "correction".json(),
                 "previousRevisionId" to firstRevision.fields.getValue("revisionId"),
                 "reason" to JsonValue.NullValue,
@@ -609,13 +766,29 @@ class EncryptedBackupServiceTest {
     private fun secret(): MutableBackupPassphrase =
         MutableBackupPassphrase.forBackupCreation("strong passphrase".toCharArray())
 
-    private fun testContainer(): PhBackupContainer = PhBackupContainer(
+    private fun testContainer(
+        keyDeriver: KeyDeriver = FastTestKeyDeriver,
+    ): PhBackupContainer = PhBackupContainer(
         TEST_PARAMETERS,
         TEST_POLICY,
-        FastTestKeyDeriver,
+        keyDeriver,
         SecureRandom(),
         BackupLimits(),
     )
+
+    private class RecordingKeyDeriver : KeyDeriver {
+        var lastPassphrase: CharArray? = null
+
+        override fun derive(
+            passphrase: CharArray,
+            salt: ByteArray,
+            parameters: Argon2idParameters,
+            destination: ByteArray,
+        ) {
+            lastPassphrase = passphrase
+            FastTestKeyDeriver.derive(passphrase, salt, parameters, destination)
+        }
+    }
 
     private fun zipNames(bytes: ByteArray): Set<String> {
         val result = linkedSetOf<String>()
@@ -687,14 +860,14 @@ class EncryptedBackupServiceTest {
         override fun openOutput(): OutputStream {
             writeFailure?.let { throw it }
             return object : ByteArrayOutputStream() {
-            override fun close() {
-                super.close()
-                outputCloseCount++
-                bytes = toByteArray().let {
-                    if (truncateOnClose == 0) it else it.copyOf(it.size - truncateOnClose)
+                override fun close() {
+                    super.close()
+                    outputCloseCount++
+                    bytes = toByteArray().let {
+                        if (truncateOnClose == 0) it else it.copyOf(it.size - truncateOnClose)
+                    }
                 }
             }
-        }
         }
 
         override fun openInput(): InputStream {

@@ -122,27 +122,46 @@ sealed interface BackupDocumentSelection {
 }
 
 class MutableBackupPassphrase private constructor(
-    private val value: CharArray,
+    private var value: CharArray?,
 ) : AutoCloseable {
-    internal fun chars(): CharArray = value
+    internal suspend fun <T> consume(block: suspend (CharArray) -> T): T {
+        val secret = synchronized(this) {
+            value?.also { value = null }
+                ?: throw IllegalStateException("Passphrase is closed or already consumed")
+        }
+        return try {
+            block(secret)
+        } finally {
+            secret.fill('\u0000')
+        }
+    }
 
     override fun close() {
-        value.fill('\u0000')
+        synchronized(this) {
+            value?.fill('\u0000')
+            value = null
+        }
     }
 
     companion object {
         /**
-         * Takes ownership after creation-strength validation. Confirmation is a UI/use-case
-         * responsibility and must happen before calling this function.
+         * Copies the passphrase into exclusive storage and immediately clears the caller's array.
+         * Confirmation is a UI/use-case responsibility and must happen before this call.
          */
         fun forBackupCreation(value: CharArray): MutableBackupPassphrase {
-            try {
-                BackupPassphrasePolicy.APPROVED_CREATION.requireValid(value)
-            } catch (failure: Exception) {
+            val owned = try {
+                value.copyOf()
+            } finally {
                 value.fill('\u0000')
-                throw failure
             }
-            return MutableBackupPassphrase(value)
+            var accepted = false
+            try {
+                BackupPassphrasePolicy.APPROVED_CREATION.requireValid(owned)
+                accepted = true
+                return MutableBackupPassphrase(owned)
+            } finally {
+                if (!accepted) owned.fill('\u0000')
+            }
         }
     }
 }

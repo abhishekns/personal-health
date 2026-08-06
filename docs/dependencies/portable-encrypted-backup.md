@@ -26,10 +26,12 @@
 
 Creation requires 12 through 256 Unicode code points and at least four distinct code
 points. The UI/use-case layer is responsible for explicit confirmation before it
-hands ownership of the mutable character array to the backup service. The array is
-cleared after success, failure, or cancellation. Passphrases are never persisted,
-logged, copied to the clipboard, placed in audit events, or written into the file.
-Restore compatibility with historical valid containers is separate from this
+hands the mutable character array to the backup service. The creation factory copies
+the validated secret into exclusive storage and immediately clears the caller's
+array. The wrapper permits one atomic consumption, rejects closed or reused
+instances, and clears its private copy after success, failure, or cancellation.
+Passphrases are never persisted, logged, copied to the clipboard, placed in audit
+events, or written into the file. Restore compatibility with historical valid containers is separate from this
 creation-strength policy.
 
 Review this dependency before every release, on any Bouncy Castle security advisory,

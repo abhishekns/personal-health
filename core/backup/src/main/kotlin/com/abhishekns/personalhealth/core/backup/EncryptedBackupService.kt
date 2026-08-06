@@ -40,13 +40,13 @@ class EncryptedBackupService internal constructor(
         selected: Set<BackupCategoryId>,
         passphrase: MutableBackupPassphrase,
         document: BackupDocumentSelection,
-    ): BackupResult = passphrase.use { secret ->
+    ): BackupResult = passphrase.consume { secret ->
         if (document == BackupDocumentSelection.Cancelled) {
-            return@use BackupResult.Failure(BackupFailure.Cancelled, false)
+            return@consume BackupResult.Failure(BackupFailure.Cancelled, false)
         }
         val selectedDocument = (document as BackupDocumentSelection.Selected).document
         validateSelection(selected)?.let {
-            return@use BackupResult.Failure(it, false)
+            return@consume BackupResult.Failure(it, false)
         }
         val createdAt = clock.instant()
         val payload = try {
@@ -56,7 +56,7 @@ class EncryptedBackupService internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use failed(
+            return@consume failed(
                 failure = BackupFailure.Serialization(failure),
                 failureCode = BackupAuditFailureCode.SERIALIZATION,
                 occurredAt = createdAt,
@@ -66,14 +66,14 @@ class EncryptedBackupService internal constructor(
 
         val receipt = try {
             selectedDocument.openOutput().use { output ->
-                container.encrypt(payload.zipLength, secret.chars(), output) { encrypted ->
+                container.encrypt(payload.zipLength, secret, output) { encrypted ->
                     BackupPayloadCodec(limits).write(payload, encrypted)
                 }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use failed(
+            return@consume failed(
                 failure = BackupFailure.DocumentWrite(failure),
                 failureCode = BackupAuditFailureCode.DOCUMENT_WRITE,
                 occurredAt = createdAt,
@@ -88,7 +88,7 @@ class EncryptedBackupService internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use failed(
+            return@consume failed(
                 failure = BackupFailure.PersistedDocumentUnreadable(failure),
                 failureCode = BackupAuditFailureCode.PERSISTED_READ,
                 occurredAt = createdAt,
@@ -98,7 +98,7 @@ class EncryptedBackupService internal constructor(
             )
         }
         if (providerLength != null && providerLength != receipt.containerLength) {
-            return@use failed(
+            return@consume failed(
                 failure = BackupFailure.PersistedLengthMismatch(
                     receipt.containerLength,
                     providerLength,
@@ -116,12 +116,12 @@ class EncryptedBackupService internal constructor(
                 container.decryptAndAuthenticate(
                     input,
                     providerLength ?: receipt.containerLength,
-                    secret.chars(),
+                    secret,
                     receipt.parameters,
                 )
             }
         } catch (failure: BackupAuthenticationException) {
-            return@use failed(
+            return@consume failed(
                 failure = BackupFailure.PersistedAuthentication(failure),
                 failureCode = BackupAuditFailureCode.AUTHENTICATION,
                 occurredAt = createdAt,
@@ -130,7 +130,7 @@ class EncryptedBackupService internal constructor(
                 document = selectedDocument,
             )
         } catch (failure: IOException) {
-            return@use failed(
+            return@consume failed(
                 failure = BackupFailure.PersistedDocumentUnreadable(failure),
                 failureCode = BackupAuditFailureCode.PERSISTED_READ,
                 occurredAt = createdAt,
@@ -141,7 +141,7 @@ class EncryptedBackupService internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use failed(
+            return@consume failed(
                 failure = BackupFailure.PersistedValidation(failure),
                 failureCode = BackupAuditFailureCode.SCHEMA_VALIDATION,
                 occurredAt = createdAt,
@@ -162,7 +162,7 @@ class EncryptedBackupService internal constructor(
             plaintext.fill(0)
         }
         if (validationFailure != null) {
-            return@use failed(
+            return@consume failed(
                 failure = BackupFailure.PersistedValidation(validationFailure),
                 failureCode = BackupAuditFailureCode.SCHEMA_VALIDATION,
                 occurredAt = createdAt,
@@ -185,7 +185,7 @@ class EncryptedBackupService internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use BackupResult.Failure(
+            return@consume BackupResult.Failure(
                 BackupFailure.AuditWrite(failure),
                 unverifiedArtifactMayRemain = true,
             )

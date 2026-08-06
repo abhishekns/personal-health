@@ -296,8 +296,9 @@ document, enters its passphrase, passes integrity and schema validation, reviews
 category/count preview, and confirms the selected categories.
 
 - **Main flow:** Decrypt into bounded temporary storage, validate before database
-  mutation, preview categories and counts, calculate conflicts, then restore in
-  atomic batches.
+  mutation, preview categories and counts, calculate conflicts, stage writes in
+  atomic batches, then publish all selected records as one all-or-nothing restore
+  operation.
 - **Conflict flow:** Identical record/version pairs are skipped; differing records
   with the same identity are presented as conflicts and never silently overwrite
   local records. The user can keep local, restore as a separate copy where valid,
@@ -307,9 +308,9 @@ category/count preview, and confirms the selected categories.
   leaves existing records unchanged and yields an actionable error.
 - **Cleanup:** Decrypted temporary data is app-private, never backed up, and removed
   after success, failure, or process recovery.
-- **Acceptance:** Restore cannot mutate data before confirmation; each failure
-  vector preserves the prior database; supported backups round-trip all selected
-  data and histories.
+- **Acceptance:** Restore cannot mutate data before confirmation; cancellation or
+  process death at any staging or publication boundary preserves the prior
+  database; supported backups round-trip all selected data and histories.
 - **Evidence:** Compatibility, conflict, fault-injection, and process-death tests.
 
 ### PH-FOUND-013: Android automatic-backup exclusion

@@ -511,10 +511,21 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
         )
         assertTrue(repository.hasPendingSecureCleanup())
         assertEquals(1, rowCount("secure_cleanup_state"))
+        assertEquals(2L, database.wellnessRecords().pendingSecureCleanupGeneration())
+        assertNull(
+            database.storageMetadata()
+                .find("secure_cleanup_completed_generation"),
+        )
+        assertEquals(
+            listOf("FAILURE"),
+            database.wellnessRecords().auditEvents()
+                .filter { it.eventType == "DELETE" }
+                .map { it.result },
+        )
     }
 
     @Test
-    fun concurrentDeletesCompletedByOneFinalizerBothReportTruthfulSuccess() = runTest {
+    fun completionRacingChangedPendingGenerationIsResolvedAtomically() = runTest {
         val firstFinalizerEntered = CompletableDeferred<Unit>()
         val releaseFirstFinalizer = CompletableDeferred<Unit>()
         val firstRepository = repository(
@@ -556,6 +567,61 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
         assertTrue(!firstRepository.hasPendingSecureCleanup())
         assertNull(firstRepository.read(firstRecord.recordId, includeEnteredInError = true))
         assertNull(secondRepository.read(secondRecord.recordId, includeEnteredInError = true))
+        val deleteAudits = database.wellnessRecords().auditEvents()
+            .filter { it.eventType == "DELETE" }
+        assertEquals(2, deleteAudits.size)
+        assertTrue(deleteAudits.all { it.result == "SUCCESS" && it.recordId == null })
+        assertEquals(
+            "2",
+            database.storageMetadata()
+                .find("secure_cleanup_completed_generation")
+                ?.value,
+        )
+    }
+
+    @Test
+    fun delayedFailedFinalizerAcceptsNewerCompletedGeneration() = runTest {
+        val firstFinalizerEntered = CompletableDeferred<Unit>()
+        val releaseFirstFinalizer = CompletableDeferred<Unit>()
+        val firstRepository = repository(
+            deletionFinalizer = DeletionFinalizer {
+                firstFinalizerEntered.complete(Unit)
+                releaseFirstFinalizer.await()
+                false
+            },
+        )
+        val secondRepository = repository(deletionFinalizer = DeletionFinalizer { true })
+        val firstRecord = assertIs<CreateRecordResult.Created<TestPayload>>(
+            firstRepository.create(command("failed-finalizer-completed-by-newer-delete")),
+        ).record
+        val secondRecord = assertIs<CreateRecordResult.Created<TestPayload>>(
+            secondRepository.create(command("newer-delete-completes-cleanup")),
+        ).record
+
+        val firstDelete = async {
+            firstRepository.permanentlyDelete(
+                DeleteRecordCommand(
+                    firstRecord.recordId,
+                    firstRecord.expectedVersion(),
+                    firstRecord.modifiedAt.plusSeconds(1),
+                ),
+            )
+        }
+        firstFinalizerEntered.await()
+        assertEquals(
+            DeleteRecordResult.Deleted,
+            secondRepository.permanentlyDelete(
+                DeleteRecordCommand(
+                    secondRecord.recordId,
+                    secondRecord.expectedVersion(),
+                    secondRecord.modifiedAt.plusSeconds(2),
+                ),
+            ),
+        )
+        releaseFirstFinalizer.complete(Unit)
+
+        assertEquals(DeleteRecordResult.Deleted, firstDelete.await())
+        assertTrue(!firstRepository.hasPendingSecureCleanup())
         val deleteAudits = database.wellnessRecords().auditEvents()
             .filter { it.eventType == "DELETE" }
         assertEquals(2, deleteAudits.size)

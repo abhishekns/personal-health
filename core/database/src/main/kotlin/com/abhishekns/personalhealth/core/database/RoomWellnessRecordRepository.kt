@@ -452,14 +452,18 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
     ): SecureCleanupResult {
         val pendingGeneration = dao.pendingSecureCleanupGeneration()
         if (pendingGeneration == null) {
-            return if (completedSecureCleanupGeneration() >= expectedGeneration) {
-                appendCleanupSuccessAudit(completionEventType, occurredAt)
-            } else {
-                secureCleanupFailure(completionEventType, occurredAt)
-            }
+            return resolveExpectedSecureCleanup(
+                expectedGeneration,
+                completionEventType,
+                occurredAt,
+            )
         }
         if (pendingGeneration < expectedGeneration) {
-            return secureCleanupFailure(completionEventType, occurredAt)
+            return resolveExpectedSecureCleanup(
+                expectedGeneration,
+                completionEventType,
+                occurredAt,
+            )
         }
         val finalized = try {
             deletionFinalizer.finalizeDeletion(database)
@@ -468,27 +472,27 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
             false
         }
         if (!finalized) {
-            return secureCleanupFailure(completionEventType, occurredAt)
+            return resolveExpectedSecureCleanup(
+                expectedGeneration,
+                completionEventType,
+                occurredAt,
+            )
         }
 
         return try {
             database.withTransaction {
-                if (completedSecureCleanupGeneration() >= expectedGeneration) {
-                    insertAudit(
+                val completedGeneration = completedSecureCleanupGeneration()
+                if (dao.clearPendingSecureCleanup(pendingGeneration) != 1) {
+                    return@withTransaction resolveExpectedSecureCleanupInTransaction(
+                        expectedGeneration,
                         completionEventType,
                         occurredAt,
-                        AuditResult.SUCCESS,
-                        null,
                     )
-                    return@withTransaction SecureCleanupResult.Completed
-                }
-                if (dao.clearPendingSecureCleanup(pendingGeneration) != 1) {
-                    throw MutationAbort.PendingCleanupChanged
                 }
                 dao.putStorageMetadata(
                     StorageMetadata(
                         name = COMPLETED_CLEANUP_GENERATION_KEY,
-                        value = pendingGeneration.toString(),
+                        value = maxOf(completedGeneration, pendingGeneration).toString(),
                         updatedAtEpochMillis = occurredAt.toEpochMilli(),
                     ),
                 )
@@ -500,40 +504,60 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                 )
                 SecureCleanupResult.Completed
             }
-        } catch (_: MutationAbort.PendingCleanupChanged) {
-            if (completedSecureCleanupGeneration() >= expectedGeneration) {
-                appendCleanupSuccessAudit(completionEventType, occurredAt)
-            } else {
-                secureCleanupFailure(completionEventType, occurredAt)
-            }
         } catch (error: SQLiteException) {
             error.rethrowIfProgrammerFault()
             SecureCleanupResult.Failed(PersistenceFailure.AuditUnavailable)
         }
     }
 
-    private suspend fun appendCleanupSuccessAudit(
+    private suspend fun resolveExpectedSecureCleanup(
+        expectedGeneration: Long,
         eventType: AuditEventType,
         occurredAt: Instant,
     ): SecureCleanupResult =
         try {
             database.withTransaction {
-                insertAudit(eventType, occurredAt, AuditResult.SUCCESS, null)
+                resolveExpectedSecureCleanupInTransaction(
+                    expectedGeneration,
+                    eventType,
+                    occurredAt,
+                )
             }
-            SecureCleanupResult.Completed
         } catch (error: SQLiteException) {
             error.rethrowIfProgrammerFault()
             SecureCleanupResult.Failed(PersistenceFailure.AuditUnavailable)
         }
 
-    private suspend fun secureCleanupFailure(
+    private suspend fun resolveExpectedSecureCleanupInTransaction(
+        expectedGeneration: Long,
         eventType: AuditEventType,
         occurredAt: Instant,
     ): SecureCleanupResult {
-        val auditFailure = appendFailureAudit(eventType, occurredAt, null)
-        return SecureCleanupResult.Failed(
-            auditFailure ?: PersistenceFailure.SecureDeletionIncomplete,
+        val completedGeneration = completedSecureCleanupGeneration()
+        val pendingGeneration = dao.pendingSecureCleanupGeneration()
+        val state = when {
+            completedGeneration >= expectedGeneration -> ExpectedCleanupState.COMPLETED
+            pendingGeneration != null && pendingGeneration >= expectedGeneration ->
+                ExpectedCleanupState.PENDING
+            else -> ExpectedCleanupState.UNVERIFIED
+        }
+        val result = when (state) {
+            ExpectedCleanupState.COMPLETED -> SecureCleanupResult.Completed
+            ExpectedCleanupState.PENDING,
+            ExpectedCleanupState.UNVERIFIED,
+            -> SecureCleanupResult.Failed(PersistenceFailure.SecureDeletionIncomplete)
+        }
+        insertAudit(
+            eventType,
+            occurredAt,
+            if (state == ExpectedCleanupState.COMPLETED) {
+                AuditResult.SUCCESS
+            } else {
+                AuditResult.FAILURE
+            },
+            null,
         )
+        return result
     }
 
     private suspend fun completedSecureCleanupGeneration(): Long {
@@ -630,7 +654,12 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
             val recordId: RecordId,
         ) : MutationAbort()
 
-        data object PendingCleanupChanged : MutationAbort()
+    }
+
+    private enum class ExpectedCleanupState {
+        COMPLETED,
+        PENDING,
+        UNVERIFIED,
     }
 
     private companion object {

@@ -38,6 +38,7 @@ internal enum class AuditEventType {
     DELETE,
     MIGRATION,
     INTEGRITY,
+    BACKUP,
 }
 
 internal enum class AuditResult {

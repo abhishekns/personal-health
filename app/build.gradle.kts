@@ -25,5 +25,6 @@ dependencies {
     implementation(project(":core:domain"))
     implementation(project(":core:database"))
     implementation(project(":core:security"))
+    implementation(project(":core:backup"))
     testImplementation(kotlin("test-junit"))
 }

@@ -8,6 +8,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 
 class CreateBackupDocumentContractInstrumentedTest {
     @Test
@@ -38,5 +40,20 @@ class CreateBackupDocumentContractInstrumentedTest {
                 Intent().setData(Uri.parse("content://provider/document/1")),
             ),
         )
+    }
+
+    @Test
+    fun deleteReturnsProviderResultAndPropagatesProviderFailure() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val uri = Uri.parse("content://provider/document/1")
+
+        assertFalse(
+            ContentResolverBackupDocument(context.contentResolver, uri) { _, _ -> false }.delete(),
+        )
+        assertFailsWith<UnsupportedOperationException> {
+            ContentResolverBackupDocument(context.contentResolver, uri) { _, _ ->
+                throw UnsupportedOperationException("provider rejected delete")
+            }.delete()
+        }
     }
 }

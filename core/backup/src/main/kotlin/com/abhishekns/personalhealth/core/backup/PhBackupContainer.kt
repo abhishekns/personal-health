@@ -23,6 +23,9 @@ internal data class KdfPolicy(
     val minimumMemoryKibibytes: Int,
     val minimumIterations: Int,
     val minimumParallelism: Int,
+    val maximumMemoryKibibytes: Int = OPERATIONAL_MAXIMUM_MEMORY_KIBIBYTES,
+    val maximumIterations: Int = OPERATIONAL_MAXIMUM_ITERATIONS,
+    val maximumParallelism: Int = OPERATIONAL_MAXIMUM_PARALLELISM,
 ) {
     fun requireAllowed(parameters: Argon2idParameters) {
         require(parameters.memoryKibibytes >= minimumMemoryKibibytes) {
@@ -34,21 +37,21 @@ internal data class KdfPolicy(
         require(parameters.parallelism >= minimumParallelism) {
             "Argon2id parallelism is below policy"
         }
-        require(parameters.memoryKibibytes <= MAX_MEMORY_KIBIBYTES) {
-            "Argon2id memory exceeds format bound"
+        require(parameters.memoryKibibytes <= maximumMemoryKibibytes) {
+            "Argon2id memory exceeds operational bound"
         }
-        require(parameters.iterations <= MAX_ITERATIONS) {
-            "Argon2id iterations exceed format bound"
+        require(parameters.iterations <= maximumIterations) {
+            "Argon2id iterations exceed operational bound"
         }
-        require(parameters.parallelism <= MAX_PARALLELISM) {
-            "Argon2id parallelism exceeds format bound"
+        require(parameters.parallelism <= maximumParallelism) {
+            "Argon2id parallelism exceeds operational bound"
         }
     }
 
-    private companion object {
-        const val MAX_MEMORY_KIBIBYTES = 256 * 1024
-        const val MAX_ITERATIONS = 10
-        const val MAX_PARALLELISM = 4
+    companion object {
+        const val OPERATIONAL_MAXIMUM_MEMORY_KIBIBYTES = 64 * 1024
+        const val OPERATIONAL_MAXIMUM_ITERATIONS = 4
+        const val OPERATIONAL_MAXIMUM_PARALLELISM = 2
     }
 }
 
@@ -84,6 +87,7 @@ internal object BouncyCastleArgon2id : KeyDeriver {
 
 internal data class ContainerWriteReceipt(
     val containerLength: Long,
+    val parameters: Argon2idParameters,
 )
 
 internal class PhBackupContainer internal constructor(
@@ -126,7 +130,7 @@ internal class PhBackupContainer internal constructor(
             val encrypting = CipherFinalizingOutputStream(output, cipher)
             writePlaintext(encrypting)
             encrypting.finish()
-            return ContainerWriteReceipt(containerLength)
+            return ContainerWriteReceipt(containerLength, parameters)
         } finally {
             key.fill(0)
             salt.fill(0)
@@ -139,12 +143,18 @@ internal class PhBackupContainer internal constructor(
         input: InputStream,
         actualLength: Long,
         passphrase: CharArray,
+        expectedParameters: Argon2idParameters? = null,
     ): ByteArray {
         require(actualLength in HEADER_LENGTH.toLong()..limits.maximumContainerBytes) {
             "Container length is outside bounds"
         }
         val header = input.readExactly(HEADER_LENGTH)
         val decoded = decodeHeader(header)
+        if (expectedParameters != null) {
+            require(decoded.parameters == expectedParameters) {
+                "Persisted KDF parameters differ from creation parameters"
+            }
+        }
         require(decoded.containerLength == actualLength) { "Container length mismatch" }
         require(decoded.ciphertextLength == actualLength - HEADER_LENGTH) {
             "Ciphertext length mismatch"

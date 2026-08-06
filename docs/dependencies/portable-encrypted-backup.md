@@ -18,6 +18,19 @@
   Algorithm identifiers and parameters are authenticated in the PHBK header.
   Production construction enforces the documented OWASP floor (19 MiB memory,
   2 iterations, parallelism 1), and verification rejects weaker or unknown suites.
+  Before any derivation, untrusted headers are also capped at the benchmark target
+  ceiling of 64 MiB, 4 iterations, and parallelism 2. Creation readback requires
+  parameters to exactly equal those used for that operation.
+
+## Backup creation passphrases
+
+Creation requires 12 through 256 Unicode code points and at least four distinct code
+points. The UI/use-case layer is responsible for explicit confirmation before it
+hands ownership of the mutable character array to the backup service. The array is
+cleared after success, failure, or cancellation. Passphrases are never persisted,
+logged, copied to the clipboard, placed in audit events, or written into the file.
+Restore compatibility with historical valid containers is separate from this
+creation-strength policy.
 
 Review this dependency before every release, on any Bouncy Castle security advisory,
 or when changing the container suite. Record the review date and replacement version

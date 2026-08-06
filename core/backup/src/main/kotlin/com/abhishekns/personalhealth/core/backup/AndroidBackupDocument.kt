@@ -58,9 +58,11 @@ private class UnboundAndroidBackupDocument(
     override fun delete(): Boolean = error("Document must be bound to ContentResolver")
 }
 
-private class ContentResolverBackupDocument(
+internal class ContentResolverBackupDocument(
     private val resolver: ContentResolver,
     private val uri: Uri,
+    private val deleteDocument: (ContentResolver, Uri) -> Boolean =
+        DocumentsContract::deleteDocument,
 ) : BackupDocument {
     override fun openOutput(): OutputStream =
         resolver.openOutputStream(uri, "wt")
@@ -83,8 +85,5 @@ private class ContentResolverBackupDocument(
         return null
     }
 
-    override fun delete(): Boolean {
-        DocumentsContract.deleteDocument(resolver, uri)
-        return true
-    }
+    override fun delete(): Boolean = deleteDocument(resolver, uri)
 }

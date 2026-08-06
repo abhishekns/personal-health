@@ -5,6 +5,10 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.time.Instant
 import java.nio.file.attribute.FileTime
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.util.UUID
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -14,10 +18,13 @@ data class BackupLimits(
     val maximumContainerBytes: Long = 64L * 1024 * 1024,
     val maximumExpandedBytes: Long = 64L * 1024 * 1024,
     val maximumEntryBytes: Int = 16 * 1024 * 1024,
-    val maximumEntries: Int = 66,
+    val maximumEntries: Int = FIXED_ZIP_ENTRY_COUNT + MAXIMUM_BACKUP_CATEGORIES,
     val maximumRecordsPerCategory: Int = 100_000,
     val json: JsonLimits = JsonLimits(),
 )
+
+const val MAXIMUM_BACKUP_CATEGORIES = 64
+const val FIXED_ZIP_ENTRY_COUNT = 3
 
 internal data class PreparedBackupPayload(
     val entries: List<PayloadEntry>,
@@ -26,7 +33,7 @@ internal data class PreparedBackupPayload(
 )
 
 internal data class ExpectedBackupCategory(
-    val schemaVersion: Int,
+    val category: ReleasedBackupCategory,
     val recordCount: Int,
 )
 
@@ -43,7 +50,7 @@ internal class BackupPayloadCodec(
         createdAt: Instant,
         appVersion: String,
     ): PreparedBackupPayload {
-        require(snapshots.size <= 64) { "Too many selected categories" }
+        require(snapshots.size <= MAXIMUM_BACKUP_CATEGORIES) { "Too many selected categories" }
         val sorted = snapshots.sortedBy { it.category.id.value }
         require(sorted.map { it.category.id }.toSet().size == sorted.size) {
             "Duplicate selected category"
@@ -85,6 +92,12 @@ internal class BackupPayloadCodec(
                 "payloadSchemaVersion" to PAYLOAD_SCHEMA_VERSION.json(),
             ),
         )
+        val expectedCategories = sorted.associate {
+            it.category.id to ExpectedBackupCategory(
+                category = it.category,
+                recordCount = it.records.size,
+            )
+        }
         val entries = buildList {
             add(bounded(PayloadEntry("manifest.json", manifest)))
             add(bounded(PayloadEntry(MANIFEST_SCHEMA_PATH, SchemaAssets.manifest)))
@@ -92,18 +105,14 @@ internal class BackupPayloadCodec(
             addAll(dataEntries)
         }
         require(entries.size <= limits.maximumEntries) { "ZIP entry count limit exceeded" }
+        verifyDocuments(entries.associate { it.name to it.bytes }, expectedCategories)
         val counter = CountingOutputStream()
         writeZip(entries, counter)
         require(counter.count <= limits.maximumExpandedBytes) { "ZIP payload limit exceeded" }
         return PreparedBackupPayload(
             entries = entries,
             zipLength = counter.count,
-            selectedCategories = sorted.associate {
-                it.category.id to ExpectedBackupCategory(
-                    schemaVersion = it.category.schemaVersion.value,
-                    recordCount = it.records.size,
-                )
-            },
+            selectedCategories = expectedCategories,
         )
     }
 
@@ -119,6 +128,13 @@ internal class BackupPayloadCodec(
             "Expanded payload limit exceeded"
         }
         val entries = readZip(plaintext)
+        verifyDocuments(entries, expectedCategories)
+    }
+
+    private fun verifyDocuments(
+        entries: Map<String, ByteArray>,
+        expectedCategories: Map<BackupCategoryId, ExpectedBackupCategory>,
+    ) {
         require(entries.keys == expectedEntryNames(expectedCategories)) { "Unexpected ZIP entries" }
         require(entries[MANIFEST_SCHEMA_PATH]!!.contentEquals(SchemaAssets.manifest)) {
             "Manifest schema differs"
@@ -128,6 +144,13 @@ internal class BackupPayloadCodec(
         }
         val manifest = StrictJsonParser(entries.getValue("manifest.json"), limits.json)
             .parse().objectValue()
+        manifest.requireFields(
+            "appVersion",
+            "categories",
+            "containerVersion",
+            "createdAt",
+            "payloadSchemaVersion",
+        )
         require(manifest.int("containerVersion") == PhBackupContainer.VERSION) {
             "Unsupported manifest container version"
         }
@@ -135,21 +158,25 @@ internal class BackupPayloadCodec(
             "Unsupported payload schema version"
         }
         Instant.parse(manifest.string("createdAt"))
-        require(manifest.string("appVersion").isNotBlank()) { "Missing app version" }
+        require(manifest.string("appVersion").length in 1..128) { "Invalid app version" }
         val categories = manifest.array("categories").values.map { it.objectValue() }
-        require(categories.size == expectedCategories.size) { "Manifest category count mismatch" }
-        val actualCategories = linkedMapOf<BackupCategoryId, ExpectedBackupCategory>()
+        require(categories.size == expectedCategories.size && categories.isNotEmpty()) {
+            "Manifest category count mismatch"
+        }
+        val actualCategories = linkedMapOf<BackupCategoryId, Pair<Int, Int>>()
         categories.forEach { category ->
+            category.requireFields("dataFile", "id", "recordCount", "schemaVersion", "sha256")
             val id = BackupCategoryId(category.string("id"))
-            val actual = ExpectedBackupCategory(
-                schemaVersion = category.int("schemaVersion"),
-                recordCount = category.int("recordCount"),
-            )
-            require(actualCategories.put(id, actual) == null) {
+            val schemaVersion = category.int("schemaVersion")
+            val count = category.int("recordCount")
+            require(actualCategories.put(id, schemaVersion to count) == null) {
                 "Duplicate manifest category"
             }
-            require(actual.schemaVersion > 0) { "Invalid category schema version" }
-            val count = actual.recordCount
+            val expected = requireNotNull(expectedCategories[id]) { "Unexpected manifest category" }
+            require(schemaVersion == expected.category.schemaVersion.value) {
+                "Unsupported category schema version"
+            }
+            require(count == expected.recordCount) { "Manifest category count mismatch" }
             if (count == 0) {
                 require(category.nullableString("dataFile") == null)
                 require(category.nullableString("sha256") == null)
@@ -158,22 +185,22 @@ internal class BackupPayloadCodec(
                 require(category.string("dataFile") == expectedPath)
                 val data = entries.getValue(expectedPath)
                 require(category.string("sha256") == data.sha256()) { "Category checksum mismatch" }
-                verifyCategoryData(data, id, actual)
+                verifyCategoryData(data, expected)
             }
         }
-        require(actualCategories == expectedCategories.toSortedMap(compareBy { it.value })) {
+        require(actualCategories.keys == expectedCategories.keys) {
             "Manifest category selection, schema, or count mismatch"
         }
     }
 
     private fun verifyCategoryData(
         bytes: ByteArray,
-        id: BackupCategoryId,
         expected: ExpectedBackupCategory,
     ) {
         val root = StrictJsonParser(bytes, limits.json).parse().objectValue()
-        require(root.string("category") == id.value)
-        require(root.int("schemaVersion") == expected.schemaVersion)
+        root.requireFields("category", "records", "schemaVersion")
+        require(root.string("category") == expected.category.id.value)
+        require(root.int("schemaVersion") == expected.category.schemaVersion.value)
         val records = root.array("records").values
         require(
             records.size == expected.recordCount &&
@@ -183,24 +210,134 @@ internal class BackupPayloadCodec(
         }
         records.forEach { recordValue ->
             val record = recordValue.objectValue()
-            require(record.string("recordId").isNotBlank())
-            require(record.string("recordType").isNotBlank())
-            require(record.int("schemaVersion") > 0)
+            record.requireFields(
+                "createdAt",
+                "eventTime",
+                "modifiedAt",
+                "recordId",
+                "recordType",
+                "revisions",
+                "schemaVersion",
+                "status",
+            )
+            val recordId = record.string("recordId").canonicalUuid()
+            require(record.string("recordType") == expected.category.recordType.value)
+            require(record.int("schemaVersion") == expected.category.schemaVersion.value)
             require(record.string("status") in setOf("active", "entered-in-error"))
             Instant.parse(record.string("createdAt"))
             Instant.parse(record.string("modifiedAt"))
-            record.objectField("eventTime")
+            record.objectField("eventTime").validateEventTime()
             val revisions = record.array("revisions").values
             require(revisions.isNotEmpty() && revisions.size <= MAX_REVISIONS_PER_RECORD)
-            revisions.forEach { revision ->
+            revisions.forEachIndexed { index, revision ->
                 val value = revision.objectValue()
-                require(value.string("revisionId").isNotBlank())
-                require(value.int("number") > 0)
+                value.requireFields(
+                    "change",
+                    "createdAt",
+                    "number",
+                    "payload",
+                    "provenance",
+                    "recordId",
+                    "revisionId",
+                )
+                value.string("revisionId").canonicalUuid()
+                require(value.string("recordId").canonicalUuid() == recordId)
+                require(value.int("number") == index + 1)
                 Instant.parse(value.string("createdAt"))
-                value.objectField("payload")
-                value.objectField("provenance")
-                value.objectField("change")
+                expected.category.payloadValidator.validate(value.objectField("payload"))
+                value.objectField("provenance").validateProvenance()
+                value.objectField("change").validateChange(index)
             }
+        }
+    }
+
+    private fun JsonValue.ObjectValue.validateEventTime() {
+        when (string("kind")) {
+            "date" -> {
+                requireFields("kind", "precision", "value")
+                require(string("precision") == "date")
+                LocalDate.parse(string("value"))
+            }
+            "instant" -> {
+                requireFields("kind", "precision", "value")
+                require(string("precision") in TIME_PRECISIONS)
+                Instant.parse(string("value"))
+            }
+            "offset-date-time" -> {
+                requireFields("kind", "offset", "precision", "value")
+                require(string("precision") in TIME_PRECISIONS)
+                LocalDateTime.parse(string("value"))
+                ZoneOffset.of(string("offset"))
+            }
+            else -> error("Unsupported event time kind")
+        }
+    }
+
+    private fun JsonValue.ObjectValue.validateChange(revisionIndex: Int) {
+        when (string("kind")) {
+            "created" -> {
+                require(revisionIndex == 0) { "Creation change must be first" }
+                requireFields("kind")
+            }
+            "correction" -> {
+                require(revisionIndex > 0) { "Correction requires a prior revision" }
+                requireFields("changedFields", "kind", "previousRevisionId", "reason")
+                string("previousRevisionId").canonicalUuid()
+                nullableString("reason")?.let { require(it.length <= 1_000) }
+                val fields = array("changedFields").values.map {
+                    (it as? JsonValue.StringValue)?.value ?: error("Invalid changed field")
+                }
+                require(fields.isNotEmpty() && fields.toSet().size == fields.size)
+                require(fields.all { FIELD_PATH.matches(it) })
+            }
+            else -> error("Unsupported revision change")
+        }
+    }
+
+    private fun JsonValue.ObjectValue.validateProvenance() {
+        requireFields(
+            "acquisitionHistory",
+            "details",
+            "originalRepresentation",
+            "originType",
+            "transformations",
+        )
+        require(string("originType") in ORIGIN_TYPES)
+        val acquisitions = array("acquisitionHistory").values
+        require(acquisitions.size <= MAX_PROVENANCE_ITEMS)
+        acquisitions.forEach {
+            val event = it.objectValue()
+            event.requireFields("acquiredAt", "method")
+            Instant.parse(event.string("acquiredAt"))
+            require(event.string("method") in ACQUISITION_METHODS)
+        }
+        val details = objectField("details")
+        details.requireFields("application", "device", "externalRecordId", "externalVersion")
+        details.fields.values.forEach { value ->
+            require(
+                value == JsonValue.NullValue ||
+                    value is JsonValue.StringValue && value.value.length <= 500,
+            ) {
+                "Invalid provenance detail"
+            }
+        }
+        when (val original = fields.getValue("originalRepresentation")) {
+            JsonValue.NullValue -> Unit
+            is JsonValue.ObjectValue -> {
+                original.requireFields("unit", "value")
+                require(original.string("value").length <= 1_000)
+                original.nullableString("unit")?.let { require(it.length <= 500) }
+            }
+            else -> error("Invalid original representation")
+        }
+        val transformations = array("transformations").values
+        require(transformations.size <= MAX_PROVENANCE_ITEMS)
+        transformations.forEach {
+            val step = it.objectValue()
+            step.requireFields("appliedAt", "identifier", "version")
+            Instant.parse(step.string("appliedAt"))
+            require(step.string("identifier").isNotBlank())
+            require(step.string("version").isNotBlank())
         }
     }
 
@@ -337,12 +474,31 @@ internal class BackupPayloadCodec(
     private fun JsonValue.ObjectValue.objectField(name: String): JsonValue.ObjectValue =
         fields[name] as? JsonValue.ObjectValue ?: error("Expected object field $name")
 
+    private fun JsonValue.ObjectValue.requireFields(vararg names: String) {
+        require(fields.keys == names.toSet()) { "JSON object fields do not match schema" }
+    }
+
+    private fun String.canonicalUuid(): String {
+        require(UUID.fromString(this).toString() == this) { "Invalid UUID" }
+        return this
+    }
+
     private companion object {
         const val PAYLOAD_SCHEMA_VERSION = 1
         const val ZIP_TIMESTAMP = 315_532_800_000L
         const val MAX_REVISIONS_PER_RECORD = 10_000
+        const val MAX_PROVENANCE_ITEMS = 10_000
         const val MANIFEST_SCHEMA_PATH = "schema/manifest-v1.schema.json"
         const val CATEGORY_SCHEMA_PATH = "schema/category-v1.schema.json"
+        val TIME_PRECISIONS = setOf("minute", "second", "millisecond", "nanosecond")
+        val ORIGIN_TYPES = setOf("manual", "health-connect", "calculated")
+        val ACQUISITION_METHODS = setOf(
+            "manual-entry",
+            "health-connect-import",
+            "calculation",
+            "backup-restore",
+        )
+        val FIELD_PATH = Regex("[a-z][A-Za-z0-9]*(?:\\.[a-z][A-Za-z0-9]*)*")
     }
 }
 

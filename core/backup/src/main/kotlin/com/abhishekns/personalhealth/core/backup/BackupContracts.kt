@@ -24,10 +24,19 @@ data class ReleasedBackupCategory(
     val id: BackupCategoryId,
     val recordType: RecordType,
     val schemaVersion: SchemaVersion,
+    val payloadValidator: BackupPayloadValidator,
 )
 
 fun interface BackupPayloadMapper<P : RecordPayload> {
     fun map(payload: P): JsonValue.ObjectValue
+}
+
+/**
+ * Enforces the released category's exact payload shape after bounded JSON parsing.
+ * Implementations must reject unknown fields and validate canonical values and units.
+ */
+fun interface BackupPayloadValidator {
+    fun validate(payload: JsonValue.ObjectValue)
 }
 
 interface BackupCategoryReader {
@@ -71,13 +80,29 @@ fun interface BackupSnapshotSource {
 
 data class BackupAuditMetadata(
     val occurredAt: Instant,
+    val result: BackupAuditResult,
     val containerVersion: Int,
     val categories: Set<BackupCategoryId>,
-    val recordCount: Int,
+    val recordCount: Int?,
+    val failureCode: BackupAuditFailureCode?,
 )
 
 fun interface BackupAuditSink {
-    suspend fun appendSuccessfulBackup(metadata: BackupAuditMetadata)
+    suspend fun append(metadata: BackupAuditMetadata)
+}
+
+enum class BackupAuditResult {
+    SUCCESS,
+    FAILURE,
+}
+
+enum class BackupAuditFailureCode {
+    SERIALIZATION,
+    DOCUMENT_WRITE,
+    PERSISTED_LENGTH,
+    PERSISTED_READ,
+    AUTHENTICATION,
+    SCHEMA_VALIDATION,
 }
 
 interface BackupDocument {
@@ -106,10 +131,62 @@ class MutableBackupPassphrase private constructor(
     }
 
     companion object {
-        fun takeOwnership(value: CharArray): MutableBackupPassphrase {
-            require(value.isNotEmpty()) { "Passphrase cannot be empty" }
+        /**
+         * Takes ownership after creation-strength validation. Confirmation is a UI/use-case
+         * responsibility and must happen before calling this function.
+         */
+        fun forBackupCreation(
+            value: CharArray,
+            policy: BackupPassphrasePolicy = BackupPassphrasePolicy.APPROVED_CREATION,
+        ): MutableBackupPassphrase {
+            try {
+                policy.requireValid(value)
+            } catch (failure: Exception) {
+                value.fill('\u0000')
+                throw failure
+            }
             return MutableBackupPassphrase(value)
         }
+    }
+}
+
+data class BackupPassphrasePolicy(
+    val minimumCodePoints: Int,
+    val maximumCodePoints: Int,
+    val minimumDistinctCodePoints: Int,
+) {
+    fun requireValid(value: CharArray) {
+        var offset = 0
+        var count = 0
+        val distinct = mutableSetOf<Int>()
+        while (offset < value.size) {
+            val first = value[offset]
+            require(!Character.isLowSurrogate(first)) { "Passphrase contains invalid Unicode" }
+            val codePoint = if (Character.isHighSurrogate(first)) {
+                require(offset + 1 < value.size && Character.isLowSurrogate(value[offset + 1])) {
+                    "Passphrase contains invalid Unicode"
+                }
+                Character.toCodePoint(first, value[offset + 1]).also { offset++ }
+            } else {
+                first.code
+            }
+            distinct += codePoint
+            count++
+            offset++
+            require(count <= maximumCodePoints) { "Passphrase exceeds maximum length" }
+        }
+        require(count >= minimumCodePoints) { "Passphrase is too short" }
+        require(distinct.size >= minimumDistinctCodePoints) {
+            "Passphrase has insufficient character diversity"
+        }
+    }
+
+    companion object {
+        val APPROVED_CREATION = BackupPassphrasePolicy(
+            minimumCodePoints = 12,
+            maximumCodePoints = 256,
+            minimumDistinctCodePoints = 4,
+        )
     }
 }
 
@@ -157,5 +234,6 @@ sealed interface BackupResult {
     data class Failure(
         val reason: BackupFailure,
         val unverifiedArtifactMayRemain: Boolean,
+        val failureAuditWriteFailed: Boolean = false,
     ) : BackupResult
 }

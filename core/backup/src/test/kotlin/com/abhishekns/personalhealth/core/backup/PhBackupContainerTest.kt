@@ -5,6 +5,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
@@ -38,7 +39,6 @@ class PhBackupContainerTest {
                 .contentEquals(second.copyOfRange(39, PhBackupContainer.HEADER_LENGTH)),
         )
     }
-
     @Test
     fun `wrong passphrase and all persisted tampering fail`() {
         val original = encrypt("payload".toByteArray(), "right".toCharArray())
@@ -113,6 +113,66 @@ class PhBackupContainerTest {
     }
 
     @Test
+    fun `creation readback rejects changed KDF profile before derivation`() {
+        val deriver = CountingKeyDeriver()
+        val container = PhBackupContainer(
+            TEST_PARAMETERS,
+            TEST_POLICY,
+            deriver,
+            SecureRandom(),
+            BackupLimits(),
+        )
+        val output = ByteArrayOutputStream()
+        val receipt = container.encrypt(7, "right".toCharArray(), output) {
+            it.write("payload".toByteArray())
+        }
+        val hostile = output.toByteArray().also { it[12] = 9 }
+
+        assertFailsWith<IllegalArgumentException> {
+            container.decryptAndAuthenticate(
+                hostile.inputStream(),
+                hostile.size.toLong(),
+                "right".toCharArray(),
+                receipt.parameters,
+            )
+        }
+        assertEquals(1, deriver.calls)
+    }
+
+    @Test
+    fun `operational KDF ceiling rejects hostile header before derivation`() {
+        val deriver = CountingKeyDeriver()
+        val container = PhBackupContainer(
+            Argon2idParameters(
+                PhBackupContainer.OWASP_MINIMUM_MEMORY_KIBIBYTES,
+                PhBackupContainer.OWASP_MINIMUM_ITERATIONS,
+                PhBackupContainer.OWASP_MINIMUM_PARALLELISM,
+            ),
+            PhBackupContainer.PRODUCTION_POLICY,
+            deriver,
+            SecureRandom(),
+            BackupLimits(),
+        )
+        val original = encrypt("payload".toByteArray(), "right".toCharArray())
+        val hostile = original.copyOf().also {
+            val memory = KdfPolicy.OPERATIONAL_MAXIMUM_MEMORY_KIBIBYTES + 1
+            it[9] = (memory ushr 24).toByte()
+            it[10] = (memory ushr 16).toByte()
+            it[11] = (memory ushr 8).toByte()
+            it[12] = memory.toByte()
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            container.decryptAndAuthenticate(
+                hostile.inputStream(),
+                hostile.size.toLong(),
+                "right".toCharArray(),
+            )
+        }
+        assertEquals(0, deriver.calls)
+    }
+
+    @Test
     fun `Bouncy Castle Argon2id derives a 256 bit key`() {
         val first = ByteArray(32)
         val second = ByteArray(32)
@@ -173,7 +233,22 @@ internal object FastTestKeyDeriver : KeyDeriver {
             digest.update((it.code ushr 8).toByte())
             digest.update(it.code.toByte())
         }
+
         digest.update(salt)
         digest.digest().copyInto(destination)
+    }
+}
+
+private class CountingKeyDeriver : KeyDeriver {
+    var calls: Int = 0
+
+    override fun derive(
+        passphrase: CharArray,
+        salt: ByteArray,
+        parameters: Argon2idParameters,
+        destination: ByteArray,
+    ) {
+        calls++
+        FastTestKeyDeriver.derive(passphrase, salt, parameters, destination)
     }
 }

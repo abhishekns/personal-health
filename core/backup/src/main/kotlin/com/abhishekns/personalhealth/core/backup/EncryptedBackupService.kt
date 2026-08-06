@@ -56,7 +56,12 @@ class EncryptedBackupService internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use BackupResult.Failure(BackupFailure.Serialization(failure), false)
+            return@use failed(
+                failure = BackupFailure.Serialization(failure),
+                failureCode = BackupAuditFailureCode.SERIALIZATION,
+                occurredAt = createdAt,
+                selected = selected,
+            )
         }
 
         val receipt = try {
@@ -68,9 +73,13 @@ class EncryptedBackupService internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use failedWithCleanup(
-                selectedDocument,
-                BackupFailure.DocumentWrite(failure),
+            return@use failed(
+                failure = BackupFailure.DocumentWrite(failure),
+                failureCode = BackupAuditFailureCode.DOCUMENT_WRITE,
+                occurredAt = createdAt,
+                selected = selected,
+                recordCount = payload.recordCount(),
+                document = selectedDocument,
             )
         }
 
@@ -79,15 +88,26 @@ class EncryptedBackupService internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use failedWithCleanup(
-                selectedDocument,
-                BackupFailure.PersistedDocumentUnreadable(failure),
+            return@use failed(
+                failure = BackupFailure.PersistedDocumentUnreadable(failure),
+                failureCode = BackupAuditFailureCode.PERSISTED_READ,
+                occurredAt = createdAt,
+                selected = selected,
+                recordCount = payload.recordCount(),
+                document = selectedDocument,
             )
         }
         if (providerLength != null && providerLength != receipt.containerLength) {
-            return@use failedWithCleanup(
-                selectedDocument,
-                BackupFailure.PersistedLengthMismatch(receipt.containerLength, providerLength),
+            return@use failed(
+                failure = BackupFailure.PersistedLengthMismatch(
+                    receipt.containerLength,
+                    providerLength,
+                ),
+                failureCode = BackupAuditFailureCode.PERSISTED_LENGTH,
+                occurredAt = createdAt,
+                selected = selected,
+                recordCount = payload.recordCount(),
+                document = selectedDocument,
             )
         }
 
@@ -97,48 +117,71 @@ class EncryptedBackupService internal constructor(
                     input,
                     providerLength ?: receipt.containerLength,
                     secret.chars(),
+                    receipt.parameters,
                 )
             }
         } catch (failure: BackupAuthenticationException) {
-            return@use failedWithCleanup(
-                selectedDocument,
-                BackupFailure.PersistedAuthentication(failure),
+            return@use failed(
+                failure = BackupFailure.PersistedAuthentication(failure),
+                failureCode = BackupAuditFailureCode.AUTHENTICATION,
+                occurredAt = createdAt,
+                selected = selected,
+                recordCount = payload.recordCount(),
+                document = selectedDocument,
             )
         } catch (failure: IOException) {
-            return@use failedWithCleanup(
-                selectedDocument,
-                BackupFailure.PersistedDocumentUnreadable(failure),
+            return@use failed(
+                failure = BackupFailure.PersistedDocumentUnreadable(failure),
+                failureCode = BackupAuditFailureCode.PERSISTED_READ,
+                occurredAt = createdAt,
+                selected = selected,
+                recordCount = payload.recordCount(),
+                document = selectedDocument,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return@use failedWithCleanup(
-                selectedDocument,
-                BackupFailure.PersistedValidation(failure),
+            return@use failed(
+                failure = BackupFailure.PersistedValidation(failure),
+                failureCode = BackupAuditFailureCode.SCHEMA_VALIDATION,
+                occurredAt = createdAt,
+                selected = selected,
+                recordCount = payload.recordCount(),
+                document = selectedDocument,
             )
         }
 
-        try {
+        val validationFailure = try {
             BackupPayloadCodec(limits).verify(plaintext, payload.selectedCategories)
+            null
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            failure
+        } finally {
             plaintext.fill(0)
-            return@use failedWithCleanup(
-                selectedDocument,
-                BackupFailure.PersistedValidation(failure),
+        }
+        if (validationFailure != null) {
+            return@use failed(
+                failure = BackupFailure.PersistedValidation(validationFailure),
+                failureCode = BackupAuditFailureCode.SCHEMA_VALIDATION,
+                occurredAt = createdAt,
+                selected = selected,
+                recordCount = payload.recordCount(),
+                document = selectedDocument,
             )
         }
-        plaintext.fill(0)
 
         val metadata = BackupAuditMetadata(
             occurredAt = createdAt,
+            result = BackupAuditResult.SUCCESS,
             containerVersion = PhBackupContainer.VERSION,
             categories = selected.toSet(),
-            recordCount = payload.selectedCategories.values.sumOf { it.recordCount },
+            recordCount = payload.recordCount(),
+            failureCode = null,
         )
         try {
-            auditSink.appendSuccessfulBackup(metadata)
+            auditSink.append(metadata)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -152,7 +195,7 @@ class EncryptedBackupService internal constructor(
                 createdAt = createdAt,
                 containerVersion = PhBackupContainer.VERSION,
                 categories = selected.toSet(),
-                recordCount = metadata.recordCount,
+                recordCount = requireNotNull(metadata.recordCount),
                 persistedLength = receipt.containerLength,
             ),
         )
@@ -174,15 +217,47 @@ class EncryptedBackupService internal constructor(
         }
     }
 
-    private fun failedWithCleanup(
-        document: BackupDocument,
+    private suspend fun failed(
         failure: BackupFailure,
+        failureCode: BackupAuditFailureCode,
+        occurredAt: java.time.Instant,
+        selected: Set<BackupCategoryId>,
+        recordCount: Int? = null,
+        document: BackupDocument? = null,
     ): BackupResult.Failure {
-        val deleted = try {
-            document.delete()
-        } catch (_: Exception) {
-            false
+        val deleted = if (document == null) {
+            true
+        } else {
+            try {
+                document.delete()
+            } catch (_: Exception) {
+                false
+            }
         }
-        return BackupResult.Failure(failure, unverifiedArtifactMayRemain = !deleted)
+        val auditFailed = try {
+            auditSink.append(
+                BackupAuditMetadata(
+                    occurredAt = occurredAt,
+                    result = BackupAuditResult.FAILURE,
+                    containerVersion = PhBackupContainer.VERSION,
+                    categories = selected.toSet(),
+                    recordCount = recordCount,
+                    failureCode = failureCode,
+                ),
+            )
+            false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            true
+        }
+        return BackupResult.Failure(
+            failure,
+            unverifiedArtifactMayRemain = !deleted,
+            failureAuditWriteFailed = auditFailed,
+        )
     }
+
+    private fun PreparedBackupPayload.recordCount(): Int =
+        selectedCategories.values.sumOf { it.recordCount }
 }

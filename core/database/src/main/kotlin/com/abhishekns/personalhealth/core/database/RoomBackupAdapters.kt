@@ -31,14 +31,14 @@ class RoomBackupAuditSink(
     private val database: WellnessDatabase,
     private val auditIds: AuditEventIdGenerator = RandomAuditEventIdGenerator,
 ) : BackupAuditSink {
-    override suspend fun appendSuccessfulBackup(metadata: BackupAuditMetadata) {
+    override suspend fun append(metadata: BackupAuditMetadata) {
         database.withTransaction {
             database.wellnessRecords().insertAuditEvent(
                 AuditEventEntity(
                     eventId = auditIds.generate(),
                     eventType = AuditEventType.BACKUP.name,
                     occurredAt = metadata.occurredAt.toStorageText(),
-                    result = AuditResult.SUCCESS.name,
+                    result = metadata.result.name,
                     appSchemaVersion = WellnessDatabase.VERSION,
                     recordId = null,
                 ),

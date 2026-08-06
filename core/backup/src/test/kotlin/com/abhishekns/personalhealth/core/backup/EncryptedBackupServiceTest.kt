@@ -14,6 +14,7 @@ import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -28,7 +29,7 @@ class EncryptedBackupServiceTest {
 
         val result = service.create(
             selected = setOf(HYDRATION),
-            passphrase = MutableBackupPassphrase.takeOwnership(ownedSecret),
+            passphrase = MutableBackupPassphrase.forBackupCreation(ownedSecret),
             document = BackupDocumentSelection.Selected(document),
         )
 
@@ -39,6 +40,8 @@ class EncryptedBackupServiceTest {
         assertEquals(1, document.inputOpenCount)
         assertTrue(ownedSecret.all { it == '\u0000' })
         assertEquals(1, audits.size)
+        assertEquals(BackupAuditResult.SUCCESS, audits.single().result)
+        assertNull(audits.single().failureCode)
         assertEquals(setOf(HYDRATION), audits.single().categories)
         assertEquals(2, audits.single().recordCount)
         assertFalse(document.bytes.toString(Charsets.ISO_8859_1).contains("do not persist"))
@@ -120,13 +123,31 @@ class EncryptedBackupServiceTest {
     }
 
     @Test
+    fun `persisted schema validation failure is audited and never succeeds`() = runBlocking {
+        val audits = mutableListOf<BackupAuditMetadata>()
+        val document = FakeDocument(
+            readTransform = { rewritePersistedStatus(it, "bogus!") },
+        )
+
+        val result = service(audits = audits).create(
+            setOf(HYDRATION),
+            secret(),
+            BackupDocumentSelection.Selected(document),
+        )
+
+        assertIs<BackupFailure.PersistedValidation>(assertIs<BackupResult.Failure>(result).reason)
+        assertEquals(BackupAuditFailureCode.SCHEMA_VALIDATION, audits.single().failureCode)
+        assertFalse(document.bytes.isNotEmpty())
+    }
+
+    @Test
     fun `cancellation clears mutable secret without touching provider or audit`() = runBlocking {
         val audits = mutableListOf<BackupAuditMetadata>()
         val value = "strong passphrase".toCharArray()
 
         val result = service(audits = audits).create(
             setOf(HYDRATION),
-            MutableBackupPassphrase.takeOwnership(value),
+            MutableBackupPassphrase.forBackupCreation(value),
             BackupDocumentSelection.Cancelled,
         )
 
@@ -136,7 +157,7 @@ class EncryptedBackupServiceTest {
     }
 
     @Test
-    fun `audit happens only after verification and failure is not success shaped`() = runBlocking {
+    fun `authentication failure appends only metadata failure audit`() = runBlocking {
         val audits = mutableListOf<BackupAuditMetadata>()
         val document = FakeDocument(modifyOnRead = true)
 
@@ -147,7 +168,11 @@ class EncryptedBackupServiceTest {
         )
 
         assertIs<BackupResult.Failure>(result)
-        assertTrue(audits.isEmpty())
+        assertEquals(1, audits.size)
+        assertEquals(BackupAuditResult.FAILURE, audits.single().result)
+        assertEquals(BackupAuditFailureCode.AUTHENTICATION, audits.single().failureCode)
+        assertEquals(setOf(HYDRATION), audits.single().categories)
+        assertEquals(2, audits.single().recordCount)
     }
 
     @Test
@@ -202,14 +227,214 @@ class EncryptedBackupServiceTest {
             codec.write(prepared.copy(entries = tamperedEntries), it)
         }.toByteArray()
 
-        kotlin.test.assertFailsWith<IllegalArgumentException> {
+        assertFailsWith<IllegalArgumentException> {
             codec.verify(tampered, prepared.selectedCategories)
         }
+    }
+
+    @Test
+    fun `creation policy is Unicode aware and rejects weak secrets before destination access`() {
+        val short = "short".toCharArray()
+        assertFailsWith<IllegalArgumentException> {
+            MutableBackupPassphrase.forBackupCreation(short)
+        }
+        assertTrue(short.all { it == '\u0000' })
+        assertFailsWith<IllegalArgumentException> {
+            MutableBackupPassphrase.forBackupCreation("aaaaaaaaaaaa".toCharArray())
+        }
+        val unicode = "🔐健康backup安全12".toCharArray()
+        MutableBackupPassphrase.forBackupCreation(unicode).close()
+        assertTrue(unicode.all { it == '\u0000' })
+    }
+
+    @Test
+    fun `audit contract is metadata-only allow-listed`() {
+        assertEquals(
+            setOf(
+                "categories",
+                "containerVersion",
+                "failureCode",
+                "occurredAt",
+                "recordCount",
+                "result",
+            ),
+            BackupAuditMetadata::class.java.declaredFields
+                .filterNot { it.isSynthetic }
+                .map { it.name }
+                .toSet(),
+        )
+        assertEquals(
+            setOf(
+                "SERIALIZATION",
+                "DOCUMENT_WRITE",
+                "PERSISTED_LENGTH",
+                "PERSISTED_READ",
+                "AUTHENTICATION",
+                "SCHEMA_VALIDATION",
+            ),
+            BackupAuditFailureCode.entries.map { it.name }.toSet(),
+        )
+    }
+
+    @Test
+    fun `generated documents reject unknown fields and incomplete provenance before output`() =
+        runBlocking {
+            val valid = snapshot(HYDRATION, 1)
+            val original = valid.records.single()
+            val unknownRecordField = valid.copy(
+                records = listOf(JsonValue.ObjectValue(original.fields + ("unknown" to 1.json()))),
+            )
+            val document = FakeDocument()
+            val audits = mutableListOf<BackupAuditMetadata>()
+
+            val result = service(
+                snapshots = listOf(unknownRecordField),
+                audits = audits,
+            ).create(
+                setOf(HYDRATION),
+                secret(),
+                BackupDocumentSelection.Selected(document),
+            )
+
+            assertIs<BackupFailure.Serialization>(assertIs<BackupResult.Failure>(result).reason)
+            assertEquals(0, document.outputCloseCount)
+            assertEquals(BackupAuditFailureCode.SERIALIZATION, audits.single().failureCode)
+
+            val revision = (original.fields.getValue("revisions") as JsonValue.ArrayValue)
+                .values.single() as JsonValue.ObjectValue
+            val incomplete = jsonObject("originType" to "manual".json())
+            val malformedRevision = JsonValue.ObjectValue(
+                revision.fields + ("provenance" to incomplete),
+            )
+            val malformedRecord = JsonValue.ObjectValue(
+                original.fields + (
+                    "revisions" to JsonValue.ArrayValue(listOf(malformedRevision))
+                    ),
+            )
+            assertFailsWith<IllegalArgumentException> {
+                BackupPayloadCodec(BackupLimits()).prepare(
+                    listOf(valid.copy(records = listOf(malformedRecord))),
+                    Instant.parse("2026-08-06T08:00:00Z"),
+                    "0.1.0",
+                )
+            }
+            Unit
+        }
+
+    @Test
+    fun `date-only event forbids offset field`() {
+        val valid = snapshot(HYDRATION, 1)
+        val record = valid.records.single()
+        val time = record.fields.getValue("eventTime") as JsonValue.ObjectValue
+        val malformed = JsonValue.ObjectValue(
+            record.fields + (
+                "eventTime" to JsonValue.ObjectValue(
+                    time.fields + ("offset" to "+00:00".json()),
+                )
+                ),
+        )
+
+        assertFailsWith<IllegalArgumentException> {
+            BackupPayloadCodec(BackupLimits()).prepare(
+                listOf(valid.copy(records = listOf(malformed))),
+                Instant.parse("2026-08-06T08:00:00Z"),
+                "0.1.0",
+            )
+        }
+    }
+
+    @Test
+    fun `invalid UUID and payload shape are rejected before encryption`() {
+        val valid = snapshot(HYDRATION, 1)
+        val record = valid.records.single()
+        val badId = JsonValue.ObjectValue(record.fields + ("recordId" to "not-a-uuid".json()))
+        assertFailsWith<IllegalArgumentException> {
+            BackupPayloadCodec(BackupLimits()).prepare(
+                listOf(valid.copy(records = listOf(badId))),
+                Instant.parse("2026-08-06T08:00:00Z"),
+                "0.1.0",
+            )
+        }
+
+        val revision = (record.fields.getValue("revisions") as JsonValue.ArrayValue)
+            .values.single() as JsonValue.ObjectValue
+        val payload = revision.fields.getValue("payload") as JsonValue.ObjectValue
+        val badPayload = JsonValue.ObjectValue(
+            payload.fields + ("unexpected" to JsonValue.BooleanValue(true)),
+        )
+        val badRevision = JsonValue.ObjectValue(revision.fields + ("payload" to badPayload))
+        val badRecord = JsonValue.ObjectValue(
+            record.fields + ("revisions" to JsonValue.ArrayValue(listOf(badRevision))),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            BackupPayloadCodec(BackupLimits()).prepare(
+                listOf(valid.copy(records = listOf(badRecord))),
+                Instant.parse("2026-08-06T08:00:00Z"),
+                "0.1.0",
+            )
+        }
+    }
+
+    @Test
+    fun `entry bound accepts 64 non-empty categories and rejects 65`() {
+        val codec = BackupPayloadCodec(BackupLimits())
+        val maximum = (0 until MAXIMUM_BACKUP_CATEGORIES).map {
+            snapshot(BackupCategoryId("category-$it"), 1)
+        }
+
+        val prepared = codec.prepare(maximum, Instant.parse("2026-08-06T08:00:00Z"), "0.1.0")
+
+        assertEquals(FIXED_ZIP_ENTRY_COUNT + MAXIMUM_BACKUP_CATEGORIES, prepared.entries.size)
+        assertFailsWith<IllegalArgumentException> {
+            codec.prepare(
+                maximum + snapshot(BackupCategoryId("category-64"), 1),
+                Instant.parse("2026-08-06T08:00:00Z"),
+                "0.1.0",
+            )
+        }
+    }
+
+    @Test
+    fun `cleanup exception preserves artifact warning and audit failure never masks primary`() =
+        runBlocking {
+            val document = FakeDocument(
+                readFailure = IOException("provider offline"),
+                deleteFailure = UnsupportedOperationException("cannot delete"),
+            )
+            val result = service(
+                auditSink = BackupAuditSink { throw IOException("audit unavailable") },
+            ).create(
+                setOf(HYDRATION),
+                secret(),
+                BackupDocumentSelection.Selected(document),
+            )
+
+            val failure = assertIs<BackupResult.Failure>(result)
+            assertIs<BackupFailure.PersistedDocumentUnreadable>(failure.reason)
+            assertTrue(failure.unverifiedArtifactMayRemain)
+            assertTrue(failure.failureAuditWriteFailed)
+        }
+
+    @Test
+    fun `document write failure is audited without secret or destination metadata`() = runBlocking {
+        val audits = mutableListOf<BackupAuditMetadata>()
+        val document = FakeDocument(writeFailure = IOException("quota exceeded"))
+
+        val result = service(audits = audits).create(
+            setOf(HYDRATION),
+            secret(),
+            BackupDocumentSelection.Selected(document),
+        )
+
+        assertIs<BackupFailure.DocumentWrite>(assertIs<BackupResult.Failure>(result).reason)
+        assertEquals(BackupAuditFailureCode.DOCUMENT_WRITE, audits.single().failureCode)
+        assertEquals(2, audits.single().recordCount)
     }
 
     private fun service(
         snapshots: List<BackupCategorySnapshot> = listOf(snapshot(HYDRATION, 2)),
         audits: MutableList<BackupAuditMetadata> = mutableListOf(),
+        auditSink: BackupAuditSink = BackupAuditSink { audits += it },
     ): EncryptedBackupService {
         val source = BackupSnapshotSource { selected ->
             snapshots.filter { it.category.id in selected }
@@ -217,9 +442,7 @@ class EncryptedBackupServiceTest {
         return EncryptedBackupService(
             knownCategories = setOf(HYDRATION, SLEEP, EMPTY),
             snapshotSource = source,
-            auditSink = BackupAuditSink {
-                audits += it
-            },
+            auditSink = auditSink,
             appVersion = "0.1.0",
             clock = Clock.fixed(Instant.parse("2026-08-06T08:00:00Z"), ZoneOffset.UTC),
             limits = BackupLimits(),
@@ -233,17 +456,25 @@ class EncryptedBackupServiceTest {
                 id,
                 recordType("wellness.${id.value}"),
                 schemaVersion(1),
+                TEST_PAYLOAD_VALIDATOR,
             ),
             records = List(count) { index ->
                 jsonObject(
                     "createdAt" to "2026-08-06T08:00:00Z".json(),
-                    "eventTime" to jsonObject(
-                        "kind" to if (index == 0) "date".json() else "offset-date-time".json(),
-                        "offset" to if (index == 0) JsonValue.NullValue else "+05:30".json(),
-                        "precision" to if (index == 0) "date".json() else "minute".json(),
-                        "value" to if (index == 0) "2026-08-06".json() else
-                            "2026-08-06T13:30".json(),
-                    ),
+                    "eventTime" to if (index == 0) {
+                        jsonObject(
+                            "kind" to "date".json(),
+                            "precision" to "date".json(),
+                            "value" to "2026-08-06".json(),
+                        )
+                    } else {
+                        jsonObject(
+                            "kind" to "offset-date-time".json(),
+                            "offset" to "+05:30".json(),
+                            "precision" to "minute".json(),
+                            "value" to "2026-08-06T13:30".json(),
+                        )
+                    },
                     "modifiedAt" to "2026-08-06T08:00:00Z".json(),
                     "recordId" to "00000000-0000-0000-0000-00000000000${index + 1}".json(),
                     "recordType" to "wellness.${id.value}".json(),
@@ -259,7 +490,24 @@ class EncryptedBackupServiceTest {
                                     "value" to JsonValue.NumberValue("250.00"),
                                 ),
                                 "provenance" to jsonObject(
+                                    "acquisitionHistory" to jsonArray(
+                                        listOf(
+                                            jsonObject(
+                                                "acquiredAt" to
+                                                    "2026-08-06T08:00:00Z".json(),
+                                                "method" to "manual-entry".json(),
+                                            ),
+                                        ),
+                                    ),
+                                    "details" to jsonObject(
+                                        "application" to JsonValue.NullValue,
+                                        "device" to JsonValue.NullValue,
+                                        "externalRecordId" to JsonValue.NullValue,
+                                        "externalVersion" to JsonValue.NullValue,
+                                    ),
+                                    "originalRepresentation" to JsonValue.NullValue,
                                     "originType" to "manual".json(),
+                                    "transformations" to jsonArray(emptyList()),
                                 ),
                                 "recordId" to
                                     "00000000-0000-0000-0000-00000000000${index + 1}".json(),
@@ -275,7 +523,7 @@ class EncryptedBackupServiceTest {
         )
 
     private fun secret(): MutableBackupPassphrase =
-        MutableBackupPassphrase.takeOwnership("strong passphrase".toCharArray())
+        MutableBackupPassphrase.forBackupCreation("strong passphrase".toCharArray())
 
     private fun testContainer(): PhBackupContainer = PhBackupContainer(
         TEST_PARAMETERS,
@@ -296,18 +544,65 @@ class EncryptedBackupServiceTest {
     private fun ByteArray.sha256(): String =
         MessageDigest.getInstance("SHA-256").digest(this).joinToString("") { "%02x".format(it) }
 
+    private fun rewritePersistedStatus(containerBytes: ByteArray, status: String): ByteArray {
+        require(status.length == "active".length)
+        val container = testContainer()
+        val plaintext = container.decryptAndAuthenticate(
+            containerBytes.inputStream(),
+            containerBytes.size.toLong(),
+            "strong passphrase".toCharArray(),
+        )
+        val entries = mutableListOf<PayloadEntry>()
+        java.util.zip.ZipInputStream(plaintext.inputStream()).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                val bytes = zip.readBytes().let {
+                    if (entry.name.startsWith("data/")) {
+                        it.toString(Charsets.UTF_8)
+                            .replace("\"status\":\"active\"", "\"status\":\"$status\"")
+                            .toByteArray()
+                    } else {
+                        it
+                    }
+                }
+                entries += PayloadEntry(entry.name, bytes)
+            }
+        }
+        val rewrittenZip = ByteArrayOutputStream().also {
+            BackupPayloadCodec(BackupLimits()).write(
+                PreparedBackupPayload(entries, 0, emptyMap()),
+                it,
+            )
+        }.toByteArray()
+        require(rewrittenZip.size == plaintext.size)
+        plaintext.fill(0)
+        return ByteArrayOutputStream().also { output ->
+            container.encrypt(
+                rewrittenZip.size.toLong(),
+                "strong passphrase".toCharArray(),
+                output,
+            ) {
+                it.write(rewrittenZip)
+            }
+        }.toByteArray()
+    }
+
     private class FakeDocument(
         private val truncateOnClose: Int = 0,
         private val readFailure: IOException? = null,
         private val deleteResult: Boolean = true,
         private val modifyOnRead: Boolean = false,
+        private val deleteFailure: Exception? = null,
+        private val writeFailure: IOException? = null,
+        private val readTransform: ((ByteArray) -> ByteArray)? = null,
     ) : BackupDocument {
         var bytes = ByteArray(0)
         var outputCloseCount = 0
         var inputOpenCount = 0
         var deleteCalled = false
-
-        override fun openOutput(): OutputStream = object : ByteArrayOutputStream() {
+        override fun openOutput(): OutputStream {
+            writeFailure?.let { throw it }
+            return object : ByteArrayOutputStream() {
             override fun close() {
                 super.close()
                 outputCloseCount++
@@ -316,11 +611,12 @@ class EncryptedBackupServiceTest {
                 }
             }
         }
+        }
 
         override fun openInput(): InputStream {
             inputOpenCount++
             readFailure?.let { throw it }
-            val persisted = bytes.copyOf()
+            val persisted = readTransform?.invoke(bytes.copyOf()) ?: bytes.copyOf()
             if (modifyOnRead) persisted[persisted.lastIndex] =
                 (persisted.last().toInt() xor 1).toByte()
             return ByteArrayInputStream(persisted)
@@ -330,6 +626,7 @@ class EncryptedBackupServiceTest {
 
         override fun delete(): Boolean {
             deleteCalled = true
+            deleteFailure?.let { throw it }
             if (deleteResult) bytes = ByteArray(0)
             return deleteResult
         }
@@ -339,6 +636,12 @@ class EncryptedBackupServiceTest {
         val HYDRATION = BackupCategoryId("hydration")
         val SLEEP = BackupCategoryId("sleep")
         val EMPTY = BackupCategoryId("empty")
+        val TEST_PAYLOAD_VALIDATOR = BackupPayloadValidator { payload ->
+            require(payload.fields.keys == setOf("note", "unit", "value"))
+            require(payload.fields["note"] is JsonValue.StringValue)
+            require(payload.fields["unit"] is JsonValue.StringValue)
+            require(payload.fields["value"] is JsonValue.NumberValue)
+        }
     }
 }
 

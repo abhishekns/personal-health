@@ -16,3 +16,11 @@ provide the requested AES-256-GCM key.
 The packaged SQLCipher `arm64-v8a` and `x86_64` ELF load segments are aligned to
 16,384 bytes, and the debug APK passes Build Tools 36 `zipalign -P 16`.
 SQLCipher documents 16 KB support from 4.6.1 onward; 4.17.0 is a later release.
+
+Permanent per-record deletion enables SQLite/SQLCipher `secure_delete` on every
+database connection and requires a successful truncating WAL checkpoint before the
+repository reports completion. Instrumented coverage checks the pragma, cascade
+removal, WAL truncation, and known-seed absence from app-managed encrypted artifacts.
+Release evidence still requires this residue test on representative physical devices;
+the encrypted-artifact scan is practical regression evidence, not a forensic erasure
+guarantee for flash media.

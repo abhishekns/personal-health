@@ -32,11 +32,15 @@ internal interface WellnessRecordDao {
         """
         SELECT * FROM wellness_records
         WHERE record_id = :recordId
+          AND record_type = :recordType
+          AND schema_version = :schemaVersion
           AND (:includeEnteredInError OR status = 'ACTIVE')
         """,
     )
     suspend fun find(
         recordId: String,
+        recordType: String,
+        schemaVersion: Int,
         includeEnteredInError: Boolean,
     ): RecordAggregate?
 
@@ -45,9 +49,15 @@ internal interface WellnessRecordDao {
         """
         SELECT * FROM wellness_records
         WHERE record_id = :recordId
+          AND record_type = :recordType
+          AND schema_version = :schemaVersion
         """,
     )
-    suspend fun findIncludingEnteredInError(recordId: String): RecordAggregate?
+    suspend fun findIncludingEnteredInError(
+        recordId: String,
+        recordType: String,
+        schemaVersion: Int,
+    ): RecordAggregate?
 
     @Transaction
     @Query(
@@ -87,12 +97,16 @@ internal interface WellnessRecordDao {
         SET modified_at = :modifiedAt,
             current_revision_number = :newRevisionNumber
         WHERE record_id = :recordId
+          AND record_type = :recordType
+          AND schema_version = :schemaVersion
           AND current_revision_number = :expectedRevisionNumber
           AND modified_at = :expectedModifiedAt
         """,
     )
     suspend fun advanceRevision(
         recordId: String,
+        recordType: String,
+        schemaVersion: Int,
         expectedRevisionNumber: Int,
         expectedModifiedAt: String,
         newRevisionNumber: Int,
@@ -105,12 +119,16 @@ internal interface WellnessRecordDao {
         SET status = :newStatus,
             modified_at = :modifiedAt
         WHERE record_id = :recordId
+          AND record_type = :recordType
+          AND schema_version = :schemaVersion
           AND current_revision_number = :expectedRevisionNumber
           AND modified_at = :expectedModifiedAt
         """,
     )
     suspend fun updateStatus(
         recordId: String,
+        recordType: String,
+        schemaVersion: Int,
         expectedRevisionNumber: Int,
         expectedModifiedAt: String,
         newStatus: String,
@@ -121,12 +139,16 @@ internal interface WellnessRecordDao {
         """
         DELETE FROM wellness_records
         WHERE record_id = :recordId
+          AND record_type = :recordType
+          AND schema_version = :schemaVersion
           AND current_revision_number = :expectedRevisionNumber
           AND modified_at = :expectedModifiedAt
         """,
     )
     suspend fun deleteRecord(
         recordId: String,
+        recordType: String,
+        schemaVersion: Int,
         expectedRevisionNumber: Int,
         expectedModifiedAt: String,
     ): Int

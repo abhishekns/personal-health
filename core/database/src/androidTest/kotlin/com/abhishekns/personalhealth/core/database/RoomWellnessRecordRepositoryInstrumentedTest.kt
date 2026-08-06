@@ -1,6 +1,7 @@
 package com.abhishekns.personalhealth.core.database
 
 import android.content.Context
+import android.database.sqlite.SQLiteMisuseException
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -12,6 +13,7 @@ import com.abhishekns.personalhealth.core.data.CreateRecordResult
 import com.abhishekns.personalhealth.core.data.DeleteRecordCommand
 import com.abhishekns.personalhealth.core.data.DeleteRecordResult
 import com.abhishekns.personalhealth.core.data.PersistenceConflict
+import com.abhishekns.personalhealth.core.data.PersistenceFailure
 import com.abhishekns.personalhealth.core.data.RecordPayloadCodec
 import com.abhishekns.personalhealth.core.data.RecordQuery
 import com.abhishekns.personalhealth.core.data.expectedVersion
@@ -85,21 +87,49 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
             repository.create(command("before-failed-correction")),
         ).record
 
-        assertFails {
-            repository.correct(
-                CorrectRecordCommand(
-                    recordId = created.recordId,
-                    expectedVersion = created.expectedVersion(),
-                    replacement = TestPayload("must-not-commit"),
-                    changedFields = setOf(valueField),
-                    correctedAt = created.modifiedAt.plusSeconds(1),
-                ),
-            )
-        }
+        val result = repository.correct(
+            CorrectRecordCommand(
+                recordId = created.recordId,
+                expectedVersion = created.expectedVersion(),
+                replacement = TestPayload("must-not-commit"),
+                changedFields = setOf(valueField),
+                correctedAt = created.modifiedAt.plusSeconds(1),
+            ),
+        )
 
+        assertEquals(
+            CorrectRecordResult.Failed(PersistenceFailure.AuditUnavailable),
+            result,
+        )
         val persisted = requireNotNull(repository.read(created.recordId))
         assertEquals(listOf("before-failed-correction"), persisted.revisions.map { it.payload.value })
         assertEquals(1, database.wellnessRecords().auditEvents().size)
+    }
+
+    @Test
+    fun storageFailureRollsBackAndWritesMinimizedFailureAudit() = runTest {
+        val auditIds = ArrayDeque(listOf("create-id", "create-id", "failure-id"))
+        val repository = repository(AuditEventIdGenerator { auditIds.removeFirst() })
+        val created = assertIs<CreateRecordResult.Created<TestPayload>>(
+            repository.create(command("before-storage-failure")),
+        ).record
+
+        val result = repository.correct(
+            correction(created, "must-not-commit", created.modifiedAt.plusSeconds(1)),
+        )
+
+        assertEquals(
+            CorrectRecordResult.Failed(PersistenceFailure.StorageUnavailable),
+            result,
+        )
+        assertEquals(
+            listOf("CREATE" to "SUCCESS", "CORRECT" to "FAILURE"),
+            database.wellnessRecords().auditEvents().map { it.eventType to it.result },
+        )
+        assertEquals(
+            "before-storage-failure",
+            repository.read(created.recordId)?.currentRevision?.payload?.value,
+        )
     }
 
     @Test
@@ -206,6 +236,86 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
             "winner",
             repository.read(initial.recordId)?.currentRevision?.payload?.value,
         )
+        assertEquals(
+            "FAILURE",
+            database.wellnessRecords().auditEvents().last().result,
+        )
+    }
+
+    @Test
+    fun fixedSchemaRepositoryCannotReadOrMutateAnotherSchema() = runTest {
+        val owner = repository()
+        val created = assertIs<CreateRecordResult.Created<TestPayload>>(
+            owner.create(command("owned-by-first-schema")),
+        ).record
+        val otherType = RecordType.parse("foundation.other").valid()
+        val otherRepository = RoomWellnessRecordRepository(
+            database = database,
+            recordType = otherType,
+            schemaVersion = schemaVersion,
+            codec = TestPayloadCodec,
+            validator = CommonRecordValidator { type, version ->
+                type == otherType && version == schemaVersion
+            },
+        )
+
+        assertNull(otherRepository.read(created.recordId, includeEnteredInError = true))
+        assertEquals(
+            CorrectRecordResult.NotFound,
+            otherRepository.correct(
+                correction(created, "cross-schema-correction", created.modifiedAt.plusSeconds(1)),
+            ),
+        )
+        assertEquals(
+            ChangeRecordStatusResult.NotFound,
+            otherRepository.markEnteredInError(
+                ChangeRecordStatusCommand(
+                    created.recordId,
+                    created.expectedVersion(),
+                    created.modifiedAt.plusSeconds(1),
+                ),
+            ),
+        )
+        assertEquals(
+            DeleteRecordResult.NotFound,
+            otherRepository.permanentlyDelete(
+                DeleteRecordCommand(
+                    created.recordId,
+                    created.expectedVersion(),
+                    created.modifiedAt.plusSeconds(1),
+                ),
+            ),
+        )
+        assertEquals(
+            "owned-by-first-schema",
+            owner.read(created.recordId)?.currentRevision?.payload?.value,
+        )
+
+        val otherVersion = SchemaVersion.of(2).valid()
+        val otherVersionRepository = RoomWellnessRecordRepository(
+            database = database,
+            recordType = recordType,
+            schemaVersion = otherVersion,
+            codec = TestPayloadCodec,
+            validator = CommonRecordValidator { type, version ->
+                type == recordType && version == otherVersion
+            },
+        )
+        assertNull(otherVersionRepository.read(created.recordId, includeEnteredInError = true))
+        assertEquals(
+            DeleteRecordResult.NotFound,
+            otherVersionRepository.permanentlyDelete(
+                DeleteRecordCommand(
+                    created.recordId,
+                    created.expectedVersion(),
+                    created.modifiedAt.plusSeconds(1),
+                ),
+            ),
+        )
+        assertEquals(
+            "owned-by-first-schema",
+            owner.read(created.recordId)?.currentRevision?.payload?.value,
+        )
     }
 
     @Test
@@ -257,6 +367,56 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
     }
 
     @Test
+    fun permanentDeleteDoesNotReportSuccessWhenWalCannotBeFinalized() = runTest {
+        val repository = repository(deletionFinalizer = DeletionFinalizer { false })
+        val created = assertIs<CreateRecordResult.Created<TestPayload>>(
+            repository.create(command("pending-secure-cleanup")),
+        ).record
+
+        val result = repository.permanentlyDelete(
+            DeleteRecordCommand(
+                created.recordId,
+                created.expectedVersion(),
+                created.modifiedAt.plusSeconds(1),
+            ),
+        )
+
+        assertEquals(
+            DeleteRecordResult.Failed(PersistenceFailure.SecureDeletionIncomplete),
+            result,
+        )
+        assertNull(repository.read(created.recordId, includeEnteredInError = true))
+        assertEquals(
+            listOf("SUCCESS", "FAILURE"),
+            database.wellnessRecords().auditEvents()
+                .filter { it.eventType == "DELETE" }
+                .map { it.result },
+        )
+    }
+
+    @Test
+    fun programmerFaultDuringDeleteFinalizationIsNotMappedToStorageFailure() = runTest {
+        val repository = repository(
+            deletionFinalizer = DeletionFinalizer {
+                throw SQLiteMisuseException("programmer fault")
+            },
+        )
+        val created = assertIs<CreateRecordResult.Created<TestPayload>>(
+            repository.create(command("programmer-fault")),
+        ).record
+
+        assertFails {
+            repository.permanentlyDelete(
+                DeleteRecordCommand(
+                    created.recordId,
+                    created.expectedVersion(),
+                    created.modifiedAt.plusSeconds(1),
+                ),
+            )
+        }
+    }
+
+    @Test
     fun foreignKeysAndAuditColumnAllowListAreEnforced() {
         val sqlite = database.openHelper.writableDatabase
         val foreignKeys = sqlite.query("PRAGMA foreign_keys").use { cursor ->
@@ -271,6 +431,11 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
         }
 
         assertEquals(1, foreignKeys)
+        val secureDelete = sqlite.query("PRAGMA secure_delete").use { cursor ->
+            check(cursor.moveToFirst())
+            cursor.getInt(0)
+        }
+        assertEquals(1, secureDelete)
         assertEquals(
             setOf(
                 "event_id",
@@ -366,6 +531,7 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
         auditIds: AuditEventIdGenerator = AuditEventIdGenerator {
             UUID.randomUUID().toString()
         },
+        deletionFinalizer: DeletionFinalizer = TruncateWalDeletionFinalizer,
     ): RoomWellnessRecordRepository<TestPayload> =
         RoomWellnessRecordRepository(
             database = database,
@@ -374,6 +540,7 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
             codec = TestPayloadCodec,
             validator = validator,
             auditIds = auditIds,
+            deletionFinalizer = deletionFinalizer,
         )
 
     private fun command(

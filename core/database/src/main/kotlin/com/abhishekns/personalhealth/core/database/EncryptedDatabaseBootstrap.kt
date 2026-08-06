@@ -220,6 +220,7 @@ internal object EncryptedDatabaseFactory {
 
         override fun postKey(connection: SQLiteConnection) {
             connection.executeRaw("PRAGMA cipher_log = NONE", null, null)
+            connection.executeRaw("PRAGMA secure_delete = ON", null, null)
         }
     }
 }

@@ -47,10 +47,12 @@ abstract class WellnessDatabase : RoomDatabase() {
 
         internal val SCHEMA_CALLBACK = object : Callback() {
             override fun onCreate(db: SupportSQLiteDatabase) {
+                db.execSQL("PRAGMA secure_delete = ON")
                 db.execSQL(CREATE_REVISION_ORDER_TRIGGER)
             }
 
             override fun onOpen(db: SupportSQLiteDatabase) {
+                db.execSQL("PRAGMA secure_delete = ON")
                 db.execSQL(CREATE_REVISION_ORDER_TRIGGER)
             }
         }

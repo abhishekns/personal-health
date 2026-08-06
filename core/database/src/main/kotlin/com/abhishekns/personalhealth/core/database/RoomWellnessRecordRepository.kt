@@ -1,5 +1,9 @@
 package com.abhishekns.personalhealth.core.database
 
+import android.database.sqlite.SQLiteBindOrColumnIndexOutOfRangeException
+import android.database.sqlite.SQLiteDatatypeMismatchException
+import android.database.sqlite.SQLiteException
+import android.database.sqlite.SQLiteMisuseException
 import androidx.room.withTransaction
 import com.abhishekns.personalhealth.core.data.ChangeRecordStatusCommand
 import com.abhishekns.personalhealth.core.data.ChangeRecordStatusResult
@@ -10,15 +14,18 @@ import com.abhishekns.personalhealth.core.data.DeleteRecordCommand
 import com.abhishekns.personalhealth.core.data.DeleteRecordResult
 import com.abhishekns.personalhealth.core.data.ExpectedRecordVersion
 import com.abhishekns.personalhealth.core.data.PersistenceConflict
+import com.abhishekns.personalhealth.core.data.PersistenceFailure
 import com.abhishekns.personalhealth.core.data.RecordPayloadCodec
 import com.abhishekns.personalhealth.core.data.RecordQuery
 import com.abhishekns.personalhealth.core.data.WellnessRecordRepository
 import com.abhishekns.personalhealth.core.domain.CommonRecordValidator
+import com.abhishekns.personalhealth.core.domain.CorrectionError
 import com.abhishekns.personalhealth.core.domain.CorrectionOutcome
 import com.abhishekns.personalhealth.core.domain.CorrectionPolicy
 import com.abhishekns.personalhealth.core.domain.CreateRecordCommand
 import com.abhishekns.personalhealth.core.domain.CreateWellnessRecord
 import com.abhishekns.personalhealth.core.domain.RecordStatusPolicy
+import com.abhishekns.personalhealth.core.domain.StatusTransitionError
 import com.abhishekns.personalhealth.core.domain.StatusTransitionOutcome
 import com.abhishekns.personalhealth.core.model.RecordId
 import com.abhishekns.personalhealth.core.model.RecordPayload
@@ -29,6 +36,8 @@ import com.abhishekns.personalhealth.core.model.ValidationOutcome
 import com.abhishekns.personalhealth.core.model.WellnessRecord
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.util.UUID
 
@@ -40,6 +49,20 @@ object RandomAuditEventIdGenerator : AuditEventIdGenerator {
     override fun generate(): String = UUID.randomUUID().toString()
 }
 
+fun interface DeletionFinalizer {
+    suspend fun finalizeDeletion(database: WellnessDatabase): Boolean
+}
+
+object TruncateWalDeletionFinalizer : DeletionFinalizer {
+    override suspend fun finalizeDeletion(database: WellnessDatabase): Boolean =
+        withContext(Dispatchers.IO) {
+            database.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").use {
+                check(it.moveToFirst())
+                it.getInt(0) == 0
+            }
+        }
+}
+
 class RoomWellnessRecordRepository<P : RecordPayload>(
     private val database: WellnessDatabase,
     private val recordType: RecordType,
@@ -47,6 +70,7 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
     private val codec: RecordPayloadCodec<P>,
     private val validator: CommonRecordValidator,
     private val auditIds: AuditEventIdGenerator = RandomAuditEventIdGenerator,
+    private val deletionFinalizer: DeletionFinalizer = TruncateWalDeletionFinalizer,
 ) : WellnessRecordRepository<P> {
     private val dao = database.wellnessRecords()
     private val creator = CreateWellnessRecord(validator = validator)
@@ -61,7 +85,15 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
         }
         val record = when (val result = creator.create(command)) {
             is ValidationOutcome.Valid -> result.value
-            is ValidationOutcome.Invalid -> return CreateRecordResult.Rejected(result.errors)
+            is ValidationOutcome.Invalid -> {
+                val auditFailure = appendFailureAudit(
+                    AuditEventType.CREATE,
+                    command.committedAt,
+                    null,
+                )
+                return auditFailure?.let { CreateRecordResult.Failed(it) }
+                    ?: CreateRecordResult.Rejected(result.errors)
+            }
         }
 
         return try {
@@ -79,11 +111,27 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                     throw MutationAbort.CreateConflict(conflict)
                 }
                 record.revisions.forEach { insertRevision(it.toEntities(codec)) }
-                insertAudit(AuditEventType.CREATE, command.committedAt, record.recordId.value)
+                insertAudit(
+                    AuditEventType.CREATE,
+                    command.committedAt,
+                    AuditResult.SUCCESS,
+                    record.recordId.value,
+                )
                 CreateRecordResult.Created(record)
             }
         } catch (abort: MutationAbort.CreateConflict) {
-            CreateRecordResult.Conflict(abort.conflict)
+            val auditFailure = appendFailureAudit(
+                AuditEventType.CREATE,
+                command.committedAt,
+                null,
+            )
+            auditFailure?.let { CreateRecordResult.Failed(it) }
+                ?: CreateRecordResult.Conflict(abort.conflict)
+        } catch (error: SQLiteException) {
+            error.rethrowIfProgrammerFault()
+            CreateRecordResult.Failed(
+                storageFailureAfterAudit(AuditEventType.CREATE, command.committedAt, null),
+            )
         }
     }
 
@@ -91,7 +139,12 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
         recordId: RecordId,
         includeEnteredInError: Boolean,
     ): WellnessRecord<P>? =
-        dao.find(recordId.value, includeEnteredInError)?.validatedDomain()
+        dao.find(
+            recordId.value,
+            recordType.value,
+            schemaVersion.value,
+            includeEnteredInError,
+        )?.validatedDomain()
 
     override fun observe(query: RecordQuery): Flow<List<WellnessRecord<P>>> {
         requireQueryMatches(query)
@@ -116,8 +169,7 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
     ): CorrectRecordResult<P> =
         try {
             database.withTransaction {
-                val current = dao.findIncludingEnteredInError(command.recordId.value)
-                    ?.validatedDomain()
+                val current = findForMutation(command.recordId)
                     ?: throw MutationAbort.NotFound
                 requireExpectedVersion(current, command.expectedVersion)
                 val corrected = when (
@@ -133,35 +185,54 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                     is CorrectionOutcome.Rejected ->
                         throw MutationAbort.CorrectionRejected(outcome.error)
                 }
-                val newRevision = corrected.currentRevision
-                val entities = newRevision.toEntities(codec)
+                val entities = corrected.currentRevision.toEntities(codec)
                 if (dao.insertRevision(entities.revision) == -1L) {
                     throw MutationAbort.CorrectionRejected(
-                        com.abhishekns.personalhealth.core.domain.CorrectionError
-                            .DuplicateRevisionIdentity,
+                        CorrectionError.DuplicateRevisionIdentity,
                     )
                 }
                 insertRevisionChildren(entities)
                 if (
                     dao.advanceRevision(
                         recordId = current.recordId.value,
+                        recordType = recordType.value,
+                        schemaVersion = schemaVersion.value,
                         expectedRevisionNumber = current.currentRevision.number.value,
                         expectedModifiedAt = current.modifiedAt.toStorageText(),
-                        newRevisionNumber = newRevision.number.value,
+                        newRevisionNumber = corrected.currentRevision.number.value,
                         modifiedAt = corrected.modifiedAt.toStorageText(),
                     ) != 1
                 ) {
                     throw MutationAbort.Stale(command.recordId)
                 }
-                insertAudit(AuditEventType.CORRECT, command.correctedAt, current.recordId.value)
+                insertAudit(
+                    AuditEventType.CORRECT,
+                    command.correctedAt,
+                    AuditResult.SUCCESS,
+                    current.recordId.value,
+                )
                 CorrectRecordResult.Corrected(corrected)
             }
         } catch (_: MutationAbort.NotFound) {
-            CorrectRecordResult.NotFound
+            correctFailureAudit(command, null)?.let { CorrectRecordResult.Failed(it) }
+                ?: CorrectRecordResult.NotFound
         } catch (abort: MutationAbort.CorrectionRejected) {
-            CorrectRecordResult.Rejected(abort.error)
+            correctFailureAudit(command, command.recordId.value)
+                ?.let { CorrectRecordResult.Failed(it) }
+                ?: CorrectRecordResult.Rejected(abort.error)
         } catch (abort: MutationAbort.Stale) {
-            CorrectRecordResult.Conflict(PersistenceConflict.StaleRecord(abort.recordId))
+            correctFailureAudit(command, command.recordId.value)
+                ?.let { CorrectRecordResult.Failed(it) }
+                ?: CorrectRecordResult.Conflict(PersistenceConflict.StaleRecord(abort.recordId))
+        } catch (error: SQLiteException) {
+            error.rethrowIfProgrammerFault()
+            CorrectRecordResult.Failed(
+                storageFailureAfterAudit(
+                    AuditEventType.CORRECT,
+                    command.correctedAt,
+                    null,
+                ),
+            )
         }
 
     override suspend fun markEnteredInError(
@@ -176,30 +247,62 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
 
     override suspend fun permanentlyDelete(
         command: DeleteRecordCommand,
-    ): DeleteRecordResult =
-        try {
+    ): DeleteRecordResult {
+        val mutationResult = try {
             database.withTransaction {
-                val current = dao.findIncludingEnteredInError(command.recordId.value)
-                    ?.validatedDomain()
+                val current = findForMutation(command.recordId)
                     ?: throw MutationAbort.NotFound
                 requireExpectedVersion(current, command.expectedVersion)
                 if (
                     dao.deleteRecord(
                         recordId = current.recordId.value,
+                        recordType = recordType.value,
+                        schemaVersion = schemaVersion.value,
                         expectedRevisionNumber = current.currentRevision.number.value,
                         expectedModifiedAt = current.modifiedAt.toStorageText(),
                     ) != 1
                 ) {
                     throw MutationAbort.Stale(command.recordId)
                 }
-                insertAudit(AuditEventType.DELETE, command.deletedAt, null)
-                DeleteRecordResult.Deleted
+                insertAudit(
+                    AuditEventType.DELETE,
+                    command.deletedAt,
+                    AuditResult.SUCCESS,
+                    null,
+                )
             }
+            null
         } catch (_: MutationAbort.NotFound) {
             DeleteRecordResult.NotFound
         } catch (abort: MutationAbort.Stale) {
             DeleteRecordResult.Conflict(PersistenceConflict.StaleRecord(abort.recordId))
+        } catch (error: SQLiteException) {
+            error.rethrowIfProgrammerFault()
+            DeleteRecordResult.Failed(PersistenceFailure.StorageUnavailable)
         }
+
+        if (mutationResult != null) {
+            val auditFailure = appendFailureAudit(
+                AuditEventType.DELETE,
+                command.deletedAt,
+                null,
+            )
+            return auditFailure?.let { DeleteRecordResult.Failed(it) } ?: mutationResult
+        }
+
+        val finalized = try {
+            deletionFinalizer.finalizeDeletion(database)
+        } catch (error: SQLiteException) {
+            error.rethrowIfProgrammerFault()
+            false
+        }
+        if (finalized) return DeleteRecordResult.Deleted
+
+        val auditFailure = appendFailureAudit(AuditEventType.DELETE, command.deletedAt, null)
+        return DeleteRecordResult.Failed(
+            auditFailure ?: PersistenceFailure.SecureDeletionIncomplete,
+        )
+    }
 
     private suspend fun changeStatus(
         command: ChangeRecordStatusCommand,
@@ -207,8 +310,7 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
     ): ChangeRecordStatusResult<P> =
         try {
             database.withTransaction {
-                val current = dao.findIncludingEnteredInError(command.recordId.value)
-                    ?.validatedDomain()
+                val current = findForMutation(command.recordId)
                     ?: throw MutationAbort.NotFound
                 requireExpectedVersion(current, command.expectedVersion)
                 val changed = when (
@@ -221,6 +323,8 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                 if (
                     dao.updateStatus(
                         recordId = current.recordId.value,
+                        recordType = recordType.value,
+                        schemaVersion = schemaVersion.value,
                         expectedRevisionNumber = current.currentRevision.number.value,
                         expectedModifiedAt = current.modifiedAt.toStorageText(),
                         newStatus = changed.status.name,
@@ -232,16 +336,75 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                 insertAudit(
                     AuditEventType.STATUS_CHANGE,
                     command.changedAt,
+                    AuditResult.SUCCESS,
                     current.recordId.value,
                 )
                 ChangeRecordStatusResult.Changed(changed)
             }
         } catch (_: MutationAbort.NotFound) {
-            ChangeRecordStatusResult.NotFound
+            statusFailureAudit(command, null)?.let { ChangeRecordStatusResult.Failed(it) }
+                ?: ChangeRecordStatusResult.NotFound
         } catch (abort: MutationAbort.StatusRejected) {
-            ChangeRecordStatusResult.Rejected(abort.error)
+            statusFailureAudit(command, command.recordId.value)
+                ?.let { ChangeRecordStatusResult.Failed(it) }
+                ?: ChangeRecordStatusResult.Rejected(abort.error)
         } catch (abort: MutationAbort.Stale) {
-            ChangeRecordStatusResult.Conflict(PersistenceConflict.StaleRecord(abort.recordId))
+            statusFailureAudit(command, command.recordId.value)
+                ?.let { ChangeRecordStatusResult.Failed(it) }
+                ?: ChangeRecordStatusResult.Conflict(
+                    PersistenceConflict.StaleRecord(abort.recordId),
+                )
+        } catch (error: SQLiteException) {
+            error.rethrowIfProgrammerFault()
+            ChangeRecordStatusResult.Failed(
+                storageFailureAfterAudit(
+                    AuditEventType.STATUS_CHANGE,
+                    command.changedAt,
+                    null,
+                ),
+            )
+        }
+
+    private suspend fun findForMutation(recordId: RecordId): WellnessRecord<P>? =
+        dao.findIncludingEnteredInError(
+            recordId.value,
+            recordType.value,
+            schemaVersion.value,
+        )?.validatedDomain()
+
+    private suspend fun correctFailureAudit(
+        command: CorrectRecordCommand<P>,
+        recordId: String?,
+    ): PersistenceFailure? =
+        appendFailureAudit(AuditEventType.CORRECT, command.correctedAt, recordId)
+
+    private suspend fun statusFailureAudit(
+        command: ChangeRecordStatusCommand,
+        recordId: String?,
+    ): PersistenceFailure? =
+        appendFailureAudit(AuditEventType.STATUS_CHANGE, command.changedAt, recordId)
+
+    private suspend fun storageFailureAfterAudit(
+        eventType: AuditEventType,
+        occurredAt: Instant,
+        recordId: String?,
+    ): PersistenceFailure =
+        appendFailureAudit(eventType, occurredAt, recordId)
+            ?: PersistenceFailure.StorageUnavailable
+
+    private suspend fun appendFailureAudit(
+        eventType: AuditEventType,
+        occurredAt: Instant,
+        recordId: String?,
+    ): PersistenceFailure? =
+        try {
+            database.withTransaction {
+                insertAudit(eventType, occurredAt, AuditResult.FAILURE, recordId)
+            }
+            null
+        } catch (error: SQLiteException) {
+            error.rethrowIfProgrammerFault()
+            PersistenceFailure.AuditUnavailable
         }
 
     private fun requireQueryMatches(query: RecordQuery) {
@@ -264,19 +427,18 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
 
     private fun RecordAggregate.validatedDomain(): WellnessRecord<P> {
         val domain = toDomain(codec)
-        return when (val result = validator.validate(domain)) {
-            is ValidationOutcome.Valid -> result.value
+        return when (validator.validate(domain)) {
+            is ValidationOutcome.Valid -> domain
             is ValidationOutcome.Invalid ->
-                throw CorruptPersistedRecordException(record.recordId, "domain structure")
+                throw CorruptPersistedRecordException(
+                    PersistedRecordCorruption.DOMAIN_STRUCTURE,
+                )
         }
     }
 
     private suspend fun insertRevision(entities: RevisionEntities) {
         if (dao.insertRevision(entities.revision) == -1L) {
-            throw CorruptPersistedRecordException(
-                entities.revision.recordId,
-                "duplicate revision",
-            )
+            throw CorruptPersistedRecordException(PersistedRecordCorruption.REVISION)
         }
         insertRevisionChildren(entities)
     }
@@ -296,6 +458,7 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
     private suspend fun insertAudit(
         eventType: AuditEventType,
         occurredAt: Instant,
+        result: AuditResult,
         recordId: String?,
     ) {
         dao.insertAuditEvent(
@@ -303,7 +466,7 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                 eventId = auditIds.generate(),
                 eventType = eventType.name,
                 occurredAt = occurredAt.toStorageText(),
-                result = AuditResult.SUCCESS.name,
+                result = result.name,
                 appSchemaVersion = WellnessDatabase.VERSION,
                 recordId = recordId,
             ),
@@ -318,15 +481,25 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
         ) : MutationAbort()
 
         class CorrectionRejected(
-            val error: com.abhishekns.personalhealth.core.domain.CorrectionError,
+            val error: CorrectionError,
         ) : MutationAbort()
 
         class StatusRejected(
-            val error: com.abhishekns.personalhealth.core.domain.StatusTransitionError,
+            val error: StatusTransitionError,
         ) : MutationAbort()
 
         class Stale(
             val recordId: RecordId,
         ) : MutationAbort()
+    }
+}
+
+private fun SQLiteException.rethrowIfProgrammerFault() {
+    if (
+        this is SQLiteMisuseException ||
+        this is SQLiteBindOrColumnIndexOutOfRangeException ||
+        this is SQLiteDatatypeMismatchException
+    ) {
+        throw this
     }
 }

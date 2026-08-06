@@ -6,7 +6,10 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.abhishekns.personalhealth.core.data.CreateRecordResult
+import com.abhishekns.personalhealth.core.data.DeleteRecordCommand
+import com.abhishekns.personalhealth.core.data.DeleteRecordResult
 import com.abhishekns.personalhealth.core.data.RecordPayloadCodec
+import com.abhishekns.personalhealth.core.data.expectedVersion
 import com.abhishekns.personalhealth.core.domain.CommonRecordValidator
 import com.abhishekns.personalhealth.core.domain.CreateRecordCommand
 import com.abhishekns.personalhealth.core.model.AcquisitionEvent
@@ -95,6 +98,39 @@ class EncryptedDatabaseInstrumentedTest {
                 ?.value,
         )
         reopened.database.close()
+
+        assertArtifactsDoNotContain(payloadSeed.toByteArray())
+    }
+
+    @Test
+    fun permanentDeleteEnablesSecureDeleteAndTruncatesEncryptedWal() = runBlocking {
+        val payloadSeed = "deleted-payload-residue-seed"
+        val opened = assertIs<EncryptedDatabaseState.Ready>(bootstrap().open())
+        val repository = encryptedRepository(opened.database)
+        val created = assertIs<CreateRecordResult.Created<EncryptedTestPayload>>(
+            repository.create(encryptedCommand(payloadSeed)),
+        ).record
+
+        assertEquals(
+            DeleteRecordResult.Deleted,
+            repository.permanentlyDelete(
+                DeleteRecordCommand(
+                    recordId = created.recordId,
+                    expectedVersion = created.expectedVersion(),
+                    deletedAt = created.modifiedAt.plusSeconds(1),
+                ),
+            ),
+        )
+        val secureDelete = opened.database.openHelper.readableDatabase
+            .query("PRAGMA secure_delete")
+            .use { cursor ->
+                check(cursor.moveToFirst())
+                cursor.getInt(0)
+            }
+        assertEquals(1, secureDelete)
+        val wal = File(context.getDatabasePath(DATABASE_NAME).path + "-wal")
+        assertTrue(!wal.exists() || wal.length() == 0L, "WAL was not truncated")
+        opened.database.close()
 
         assertArtifactsDoNotContain(payloadSeed.toByteArray())
     }

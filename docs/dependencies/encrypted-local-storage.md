@@ -1,0 +1,18 @@
+# Encrypted local-storage dependencies
+
+Pinned for the encrypted-storage bootstrap:
+
+| Dependency | Version | Minimum Android | License | Selection evidence |
+|---|---:|---:|---|---|
+| AndroidX Room | 2.8.4 | API 23 | Apache-2.0 | Current stable Room release; project minimum remains API 28. |
+| AndroidX SQLite | 2.6.2 | API 23 | Apache-2.0 | Version used by both Room 2.8.4 and SQLCipher Android 4.17.0. |
+| SQLCipher for Android | 4.17.0 | API 23 | BSD-3-Clause | Current maintained `net.zetetic:sqlcipher-android` release; the deprecated `android-database-sqlcipher` artifact is not used. |
+| Kotlin Symbol Processing | 2.3.11 | Build-time only | Apache-2.0 | Current stable KSP plugin used only for Room code generation. |
+
+The application minimum is API 28. StrongBox preference uses API 28 APIs and
+falls back to a non-StrongBox Android Keystore AES key when StrongBox cannot
+provide the requested AES-256-GCM key.
+
+The packaged SQLCipher `arm64-v8a` and `x86_64` ELF load segments are aligned to
+16,384 bytes, and the debug APK passes Build Tools 36 `zipalign -P 16`.
+SQLCipher documents 16 KB support from 4.6.1 onward; 4.17.0 is a later release.

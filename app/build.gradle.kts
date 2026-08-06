@@ -23,4 +23,7 @@ android {
 
 dependencies {
     implementation(project(":core:domain"))
+    implementation(project(":core:database"))
+    implementation(project(":core:security"))
+    testImplementation(kotlin("test-junit"))
 }

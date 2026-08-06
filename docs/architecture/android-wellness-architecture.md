@@ -172,8 +172,9 @@ RecordRevision
    including their own Google Drive when its provider is installed.
 4. A consistent read transaction streams versioned JSON into a ZIP stream.
 5. The ZIP stream is encrypted and authenticated before reaching the selected URI.
-6. The app reports success only after the cipher and provider stream close without
-   error and local counts match the manifest.
+6. After both streams close, the app reopens the selected URI, verifies the expected
+   container length, authenticates the complete persisted container, and validates
+   its manifest and category counts before reporting success.
 
 ### Restore
 1. `ACTION_OPEN_DOCUMENT` returns a user-selected backup URI.
@@ -264,11 +265,14 @@ exceed the then-current OWASP minimum and be benchmarked on the minimum supporte
 device without weakening the published floor. The complete algorithm suite and
 parameters are stored in the header for cryptographic agility.
 
-Export uses streaming encryption. Restore writes decrypted bytes to no-backup
-temporary storage and does not parse or expose them until the final GCM tag is
-verified. The maximum accepted encrypted size, expanded ZIP size, entry count,
-per-entry size, nesting, JSON depth, string length, and record count are fixed
-release configuration and checked before allocation or database mutation.
+Export uses streaming encryption, then reopens the selected URI and authenticates
+the persisted container before reporting success. Readback must verify the expected
+container length and persisted manifest/category counts; inability to reopen or
+fully verify the document is a failed backup. Restore writes decrypted bytes to
+no-backup temporary storage and does not parse or expose them until the final GCM
+tag is verified. The maximum accepted encrypted size, expanded ZIP size, entry
+count, per-entry size, nesting, JSON depth, string length, and record count are
+fixed release configuration and checked before allocation or database mutation.
 
 ## Security boundaries
 
@@ -278,7 +282,7 @@ release configuration and checked before allocation or database mutation.
 | Domain to database | Partial writes or payload leakage | Repository transactions and encrypted database |
 | App storage to device reader | Offline plaintext recovery | SQLCipher and Keystore-wrapped random key |
 | App to Health Connect | Excessive permissions or source loss | Per-type read permission and adapter allow list |
-| App to document provider | Provider observes content or truncates writes | Passphrase encryption and finalization checks |
+| App to document provider | Provider observes content or truncates writes | Passphrase encryption and authenticated persisted-document readback |
 | Backup to restore parser | Tampering, zip bomb, downgrade | AEAD, bounded parser, strict versions and schemas |
 | Diagnostics boundary | Health data in logs/support | Compile-time event allow list and redaction tests |
 
@@ -318,7 +322,7 @@ components expose static policy content only.
 | Database full/write error | Prior transaction remains current |
 | Keystore key unavailable | Locked recovery state; no replacement or false empty state |
 | Migration failure | Prior readable store preserved where platform permits |
-| Backup cancelled/interrupted | No completion record; incomplete provider file removed when possible |
+| Backup cancelled, interrupted, or fails readback verification | No completion record; incomplete provider file removed when possible |
 | Wrong passphrase/tampered file | No database mutation; generic authentication failure |
 | Restore process death | Existing database consistent; stale plaintext staging removed on next launch |
 | Health Connect unavailable | Manual features remain fully usable |
@@ -330,8 +334,9 @@ components expose static policy content only.
   corruption, storage exhaustion, and artifact inspection.
 - Keystore tests on API 28, current Android, TEE-only, StrongBox-capable, and key
   invalidation devices.
-- Backup golden files, JSON Schema, round-trip, wrong-passphrase, tamper, truncation,
-  zip-bomb, low-space, provider-failure, and compatibility tests.
+- Backup golden files, JSON Schema, round-trip, wrong-passphrase, tamper, persisted
+  truncation/readback, zip-bomb, low-space, provider-failure, and compatibility
+  tests.
 - Compose UI and accessibility tests plus TalkBack, large text, keyboard/switch,
   contrast, and reduced-motion manual evidence.
 - Health Connect fake-client contract tests and representative device integration
@@ -357,4 +362,3 @@ components expose static policy content only.
   and quantitative performance budgets.
 - Optional app-entry biometric/device-credential lock.
 - Scheduled backup. The MVP supports user-initiated backup only.
-

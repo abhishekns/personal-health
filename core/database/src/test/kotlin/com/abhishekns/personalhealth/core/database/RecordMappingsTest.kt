@@ -24,6 +24,8 @@ import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 
 class RecordMappingsTest {
     @Test
@@ -144,6 +146,36 @@ class RecordMappingsTest {
             listOf(earlier.toStorageText(), later.toStorageText()),
             listOf(later.toStorageText(), earlier.toStorageText()).sorted(),
         )
+    }
+
+    @Test
+    fun `corruption diagnostics never contain stable identifiers or persisted values`() {
+        val stableId = "8ea8f2f2-15a5-4e9f-b29e-6c69d89df444"
+        val aggregate = RecordAggregate(
+            record = RecordEntity(
+                recordId = stableId,
+                recordType = "INVALID SENSITIVE VALUE",
+                schemaVersion = 1,
+                status = "ACTIVE",
+                eventTimeKind = "INSTANT",
+                eventTimeValue = "2026-08-06T07:00:00.000000000Z",
+                eventTimeOffsetSeconds = null,
+                eventTimePrecision = "SECOND",
+                createdAt = "2026-08-06T07:00:00.000000000Z",
+                modifiedAt = "2026-08-06T07:00:00.000000000Z",
+                currentRevisionNumber = 0,
+                sourceIdentityKey = null,
+            ),
+            revisions = emptyList(),
+        )
+
+        val error = assertFailsWith<CorruptPersistedRecordException> {
+            aggregate.toDomain(MappingPayloadCodec)
+        }
+
+        assertEquals(PersistedRecordCorruption.REVISION, error.corruption)
+        assertFalse(error.message.orEmpty().contains(stableId))
+        assertFalse(error.message.orEmpty().contains("SENSITIVE"))
     }
 }
 

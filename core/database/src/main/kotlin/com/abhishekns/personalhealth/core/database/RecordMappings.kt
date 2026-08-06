@@ -46,10 +46,20 @@ internal enum class AuditResult {
     FAILURE,
 }
 
+internal enum class PersistedRecordCorruption {
+    IDENTITY,
+    SCHEMA,
+    STATUS,
+    TIME,
+    REVISION,
+    PROVENANCE,
+    CHANGE,
+    DOMAIN_STRUCTURE,
+}
+
 internal class CorruptPersistedRecordException(
-    recordId: String,
-    field: String,
-) : IllegalStateException("Persisted record $recordId has invalid $field")
+    val corruption: PersistedRecordCorruption,
+) : IllegalStateException("Persisted record failed integrity validation: ${corruption.name}")
 
 internal fun <P : RecordPayload> WellnessRecord<P>.toRecordEntity(): RecordEntity {
     val encodedTime = eventTime.toEncoded()
@@ -128,51 +138,49 @@ internal fun <P : RecordPayload> RecordAggregate.toDomain(
     val id = record.recordId
     val revisions = revisions
         .sortedBy { it.revision.revisionNumber }
-        .map { it.toDomain(codec, id) }
+        .map { it.toDomain(codec) }
     if (revisions.lastOrNull()?.number?.value != record.currentRevisionNumber) {
-        throw CorruptPersistedRecordException(id, "current revision")
+        throw CorruptPersistedRecordException(PersistedRecordCorruption.REVISION)
     }
     return WellnessRecord(
-        recordId = RecordId.parse(id).validOrCorrupt(id, "record id"),
-        recordType = RecordType.parse(record.recordType).validOrCorrupt(id, "record type"),
-        schemaVersion = SchemaVersion.of(record.schemaVersion).validOrCorrupt(id, "schema version"),
-        status = enumOrCorrupt<RecordStatus>(record.status, id, "status"),
-        eventTime = record.toRecordTime(id),
-        createdAt = parseInstant(record.createdAt, id, "created time"),
-        modifiedAt = parseInstant(record.modifiedAt, id, "modified time"),
+        recordId = RecordId.parse(id).validOrCorrupt(PersistedRecordCorruption.IDENTITY),
+        recordType = RecordType.parse(record.recordType)
+            .validOrCorrupt(PersistedRecordCorruption.SCHEMA),
+        schemaVersion = SchemaVersion.of(record.schemaVersion)
+            .validOrCorrupt(PersistedRecordCorruption.SCHEMA),
+        status = enumOrCorrupt(record.status, PersistedRecordCorruption.STATUS),
+        eventTime = record.toRecordTime(),
+        createdAt = parseInstant(record.createdAt, PersistedRecordCorruption.TIME),
+        modifiedAt = parseInstant(record.modifiedAt, PersistedRecordCorruption.TIME),
         revisions = revisions,
     )
 }
 
 private fun <P : RecordPayload> RevisionAggregate.toDomain(
     codec: RecordPayloadCodec<P>,
-    expectedRecordId: String,
 ): RecordRevision<P> {
     val entity = revision
     val revisionId = RevisionId.parse(entity.revisionId)
-        .validOrCorrupt(expectedRecordId, "revision id")
+        .validOrCorrupt(PersistedRecordCorruption.REVISION)
     val change = when (entity.changeKind) {
         "CREATED" -> {
             if (entity.previousRevisionId != null || changedFields.isNotEmpty()) {
-                throw CorruptPersistedRecordException(expectedRecordId, "creation metadata")
+                throw CorruptPersistedRecordException(PersistedRecordCorruption.CHANGE)
             }
             RevisionChange.Created
         }
         "CORRECTION" -> RevisionChange.Correction(
             previousRevisionId = RevisionId.parse(
                 entity.previousRevisionId
-                    ?: throw CorruptPersistedRecordException(
-                        expectedRecordId,
-                        "previous revision id",
-                    ),
-            ).validOrCorrupt(expectedRecordId, "previous revision id"),
+                    ?: throw CorruptPersistedRecordException(PersistedRecordCorruption.CHANGE),
+            ).validOrCorrupt(PersistedRecordCorruption.CHANGE),
             changedFields = changedFields.mapTo(linkedSetOf()) {
                 FieldPath.parse(it.fieldPath)
-                    .validOrCorrupt(expectedRecordId, "changed field")
+                    .validOrCorrupt(PersistedRecordCorruption.CHANGE)
             },
             reason = entity.changeReason,
         )
-        else -> throw CorruptPersistedRecordException(expectedRecordId, "change kind")
+        else -> throw CorruptPersistedRecordException(PersistedRecordCorruption.CHANGE)
     }
     val details = SourceDetails(
         application = entity.sourceApplication.toSourceText(),
@@ -181,15 +189,20 @@ private fun <P : RecordPayload> RevisionAggregate.toDomain(
         externalVersion = entity.externalVersion.toSourceText(),
     )
     val provenance = Provenance(
-        originType = enumOrCorrupt(entity.originType, expectedRecordId, "origin type"),
+        originType = enumOrCorrupt(
+            entity.originType,
+            PersistedRecordCorruption.PROVENANCE,
+        ),
         acquisitionHistory = acquisitions.sortedBy { it.position }.map {
             AcquisitionEvent(
                 method = enumOrCorrupt(
                     it.method,
-                    expectedRecordId,
-                    "acquisition method",
+                    PersistedRecordCorruption.PROVENANCE,
                 ),
-                acquiredAt = parseInstant(it.acquiredAt, expectedRecordId, "acquisition time"),
+                acquiredAt = parseInstant(
+                    it.acquiredAt,
+                    PersistedRecordCorruption.PROVENANCE,
+                ),
             )
         },
         details = details,
@@ -200,51 +213,53 @@ private fun <P : RecordPayload> RevisionAggregate.toDomain(
             TransformationStep(
                 identifier = it.identifier,
                 version = it.version,
-                appliedAt = parseInstant(it.appliedAt, expectedRecordId, "transformation time"),
+                appliedAt = parseInstant(
+                    it.appliedAt,
+                    PersistedRecordCorruption.PROVENANCE,
+                ),
             )
         },
     )
     return RecordRevision(
         revisionId = revisionId,
         recordId = RecordId.parse(entity.recordId)
-            .validOrCorrupt(expectedRecordId, "revision record id"),
+            .validOrCorrupt(PersistedRecordCorruption.REVISION),
         number = RevisionNumber.of(entity.revisionNumber)
-            .validOrCorrupt(expectedRecordId, "revision number"),
+            .validOrCorrupt(PersistedRecordCorruption.REVISION),
         payload = codec.decode(entity.payloadBytes.copyOf()),
         provenance = provenance,
-        createdAt = parseInstant(entity.createdAt, expectedRecordId, "revision time"),
+        createdAt = parseInstant(entity.createdAt, PersistedRecordCorruption.REVISION),
         change = change,
     )
 }
 
-private fun RecordEntity.toRecordTime(recordId: String): RecordTime {
+private fun RecordEntity.toRecordTime(): RecordTime {
     val precision = enumOrCorrupt<TimePrecision>(
         eventTimePrecision,
-        recordId,
-        "event precision",
+        PersistedRecordCorruption.TIME,
     )
     return when (eventTimeKind) {
         "DATE" -> {
             if (precision != TimePrecision.DATE || eventTimeOffsetSeconds != null) {
-                throw CorruptPersistedRecordException(recordId, "date-only time")
+                throw CorruptPersistedRecordException(PersistedRecordCorruption.TIME)
             }
             RecordTime.dateOnly(
-                parseDate(eventTimeValue, recordId, "event date"),
+                parseDate(eventTimeValue, PersistedRecordCorruption.TIME),
             )
         }
         "INSTANT" -> RecordTime.instant(
-            parseInstant(eventTimeValue, recordId, "event instant"),
+            parseInstant(eventTimeValue, PersistedRecordCorruption.TIME),
             precision,
-        ).validOrCorrupt(recordId, "event precision")
+        ).validOrCorrupt(PersistedRecordCorruption.TIME)
         "OFFSET_DATE_TIME" -> RecordTime.offsetDateTime(
-            parseDateTime(eventTimeValue, recordId, "event local date-time"),
+            parseDateTime(eventTimeValue, PersistedRecordCorruption.TIME),
             ZoneOffset.ofTotalSeconds(
                 eventTimeOffsetSeconds
-                    ?: throw CorruptPersistedRecordException(recordId, "event offset"),
+                    ?: throw CorruptPersistedRecordException(PersistedRecordCorruption.TIME),
             ),
             precision,
-        ).validOrCorrupt(recordId, "event precision")
-        else -> throw CorruptPersistedRecordException(recordId, "event time kind")
+        ).validOrCorrupt(PersistedRecordCorruption.TIME)
+        else -> throw CorruptPersistedRecordException(PersistedRecordCorruption.TIME)
     }
 }
 
@@ -289,16 +304,18 @@ private fun String?.toSourceText(): SourceText =
 
 private inline fun <reified T : Enum<T>> enumOrCorrupt(
     value: String,
-    recordId: String,
-    field: String,
+    corruption: PersistedRecordCorruption,
 ): T = enumValues<T>().singleOrNull { it.name == value }
-    ?: throw CorruptPersistedRecordException(recordId, field)
+    ?: throw CorruptPersistedRecordException(corruption)
 
-private fun parseInstant(value: String, recordId: String, field: String): Instant =
+private fun parseInstant(
+    value: String,
+    corruption: PersistedRecordCorruption,
+): Instant =
     try {
         Instant.parse(value)
     } catch (_: java.time.format.DateTimeParseException) {
-        throw CorruptPersistedRecordException(recordId, field)
+        throw CorruptPersistedRecordException(corruption)
     }
 
 internal fun Instant.toStorageText(): String = STORAGE_INSTANT_FORMATTER.format(this)
@@ -306,24 +323,29 @@ internal fun Instant.toStorageText(): String = STORAGE_INSTANT_FORMATTER.format(
 private val STORAGE_INSTANT_FORMATTER: DateTimeFormatter =
     DateTimeFormatterBuilder().appendInstant(9).toFormatter()
 
-private fun parseDate(value: String, recordId: String, field: String): LocalDate =
+private fun parseDate(
+    value: String,
+    corruption: PersistedRecordCorruption,
+): LocalDate =
     try {
         LocalDate.parse(value)
     } catch (_: java.time.format.DateTimeParseException) {
-        throw CorruptPersistedRecordException(recordId, field)
+        throw CorruptPersistedRecordException(corruption)
     }
 
-private fun parseDateTime(value: String, recordId: String, field: String): LocalDateTime =
+private fun parseDateTime(
+    value: String,
+    corruption: PersistedRecordCorruption,
+): LocalDateTime =
     try {
         LocalDateTime.parse(value)
     } catch (_: java.time.format.DateTimeParseException) {
-        throw CorruptPersistedRecordException(recordId, field)
+        throw CorruptPersistedRecordException(corruption)
     }
 
 private fun <T, E> ValidationOutcome<T, E>.validOrCorrupt(
-    recordId: String,
-    field: String,
+    corruption: PersistedRecordCorruption,
 ): T = when (this) {
     is ValidationOutcome.Valid -> value
-    is ValidationOutcome.Invalid -> throw CorruptPersistedRecordException(recordId, field)
+    is ValidationOutcome.Invalid -> throw CorruptPersistedRecordException(corruption)
 }

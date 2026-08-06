@@ -58,6 +58,14 @@ sealed interface PersistenceConflict {
     data class StaleRecord(val recordId: RecordId) : PersistenceConflict
 }
 
+sealed interface PersistenceFailure {
+    data object StorageUnavailable : PersistenceFailure
+
+    data object AuditUnavailable : PersistenceFailure
+
+    data object SecureDeletionIncomplete : PersistenceFailure
+}
+
 sealed interface CreateRecordResult<out P : RecordPayload> {
     data class Created<P : RecordPayload>(
         val record: WellnessRecord<P>,
@@ -69,6 +77,10 @@ sealed interface CreateRecordResult<out P : RecordPayload> {
 
     data class Conflict(
         val conflict: PersistenceConflict,
+    ) : CreateRecordResult<Nothing>
+
+    data class Failed(
+        val failure: PersistenceFailure,
     ) : CreateRecordResult<Nothing>
 }
 
@@ -86,6 +98,10 @@ sealed interface CorrectRecordResult<out P : RecordPayload> {
     data class Conflict(
         val conflict: PersistenceConflict.StaleRecord,
     ) : CorrectRecordResult<Nothing>
+
+    data class Failed(
+        val failure: PersistenceFailure,
+    ) : CorrectRecordResult<Nothing>
 }
 
 sealed interface ChangeRecordStatusResult<out P : RecordPayload> {
@@ -102,6 +118,10 @@ sealed interface ChangeRecordStatusResult<out P : RecordPayload> {
     data class Conflict(
         val conflict: PersistenceConflict.StaleRecord,
     ) : ChangeRecordStatusResult<Nothing>
+
+    data class Failed(
+        val failure: PersistenceFailure,
+    ) : ChangeRecordStatusResult<Nothing>
 }
 
 sealed interface DeleteRecordResult {
@@ -111,6 +131,10 @@ sealed interface DeleteRecordResult {
 
     data class Conflict(
         val conflict: PersistenceConflict.StaleRecord,
+    ) : DeleteRecordResult
+
+    data class Failed(
+        val failure: PersistenceFailure,
     ) : DeleteRecordResult
 }
 

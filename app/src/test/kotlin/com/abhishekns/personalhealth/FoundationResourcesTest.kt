@@ -40,6 +40,19 @@ class FoundationResourcesTest {
 
         assertEquals("true", application.androidAttribute("supportsRtl"))
         assertEquals("@string/app_name", application.androidAttribute("label"))
+        assertEquals("@mipmap/ic_launcher", application.androidAttribute("icon"))
+        val activities = manifest.getElementsByTagName("activity")
+        assertEquals(1, activities.length)
+        val activity = activities.item(0) as Element
+        assertEquals(".MainActivity", activity.androidAttribute("name"))
+        assertEquals("true", activity.androidAttribute("exported"))
+        val categories = manifest.getElementsByTagName("category")
+        assertTrue(
+            (0 until categories.length).any {
+                (categories.item(it) as Element).androidAttribute("name") ==
+                    "android.intent.category.LAUNCHER"
+            },
+        )
         val permissions = manifest.getElementsByTagName("uses-permission")
         for (index in 0 until permissions.length) {
             val permission = permissions.item(index) as Element
@@ -74,6 +87,15 @@ class FoundationResourcesTest {
                     assertFalse(content.contains(token), "${source.name} contains $token")
                 }
             }
+    }
+
+    @Test
+    fun sensitiveComposeInputsAreNotSavedAcrossProcessState() {
+        val activity = projectFile(
+            "src/main/kotlin/com/abhishekns/personalhealth/MainActivity.kt",
+        ).readText()
+        assertFalse(activity.contains("rememberSaveable"))
+        assertFalse(activity.contains("SavedStateHandle"))
     }
 
     @Test

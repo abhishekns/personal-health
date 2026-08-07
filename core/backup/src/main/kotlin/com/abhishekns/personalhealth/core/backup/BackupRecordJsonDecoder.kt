@@ -54,7 +54,7 @@ internal object BackupRecordJsonDecoder {
             modifiedAt = Instant.parse(value.string("modifiedAt")),
             revisions = revisions,
         )
-        return when (
+        val validated = when (
             CommonRecordValidator { type, version ->
                 type == recordType && version == schemaVersion
             }.validate(record)
@@ -62,6 +62,8 @@ internal object BackupRecordJsonDecoder {
             is ValidationOutcome.Valid -> record
             is ValidationOutcome.Invalid -> error("Restored record failed structural validation")
         }
+        contract.recordValidator.validate(validated)
+        return validated
     }
 
     private fun <P : RecordPayload> JsonValue.ObjectValue.toRevision(

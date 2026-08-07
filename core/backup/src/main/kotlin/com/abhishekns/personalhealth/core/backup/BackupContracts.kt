@@ -55,10 +55,15 @@ fun interface BackupPayloadSemantics<P : RecordPayload> {
     ): Boolean
 }
 
+fun interface RestoreRecordValidator<P : RecordPayload> {
+    fun validate(record: WellnessRecord<P>)
+}
+
 class ReleasedRestoreCategory<P : RecordPayload>(
     val category: ReleasedBackupCategory,
     val payloadDecoder: BackupPayloadDecoder<P>,
     val payloadSemantics: BackupPayloadSemantics<P>,
+    val recordValidator: RestoreRecordValidator<P> = RestoreRecordValidator { },
 )
 
 interface BackupCategoryReader {

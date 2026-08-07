@@ -188,6 +188,8 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                         replacement = command.replacement,
                         changedFields = command.changedFields,
                         correctedAt = command.correctedAt,
+                        replacementEventTime = command.replacementEventTime,
+                        replacementProvenance = command.replacementProvenance,
                         reason = command.reason,
                     )
                 ) {
@@ -195,6 +197,7 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                     is CorrectionOutcome.Rejected ->
                         throw MutationAbort.CorrectionRejected(outcome.error)
                 }
+                val encodedTime = corrected.eventTime.toEncoded()
                 val entities = corrected.currentRevision.toEntities(codec)
                 if (dao.insertRevision(entities.revision) == -1L) {
                     throw MutationAbort.CorrectionRejected(
@@ -210,6 +213,10 @@ class RoomWellnessRecordRepository<P : RecordPayload>(
                         expectedRevisionNumber = current.currentRevision.number.value,
                         expectedModifiedAt = current.modifiedAt.toStorageText(),
                         newRevisionNumber = corrected.currentRevision.number.value,
+                        eventTimeKind = encodedTime.kind,
+                        eventTimeValue = encodedTime.value,
+                        eventTimeOffsetSeconds = encodedTime.offsetSeconds,
+                        eventTimePrecision = corrected.eventTime.precision.name,
                         modifiedAt = corrected.modifiedAt.toStorageText(),
                     ) != 1
                 ) {

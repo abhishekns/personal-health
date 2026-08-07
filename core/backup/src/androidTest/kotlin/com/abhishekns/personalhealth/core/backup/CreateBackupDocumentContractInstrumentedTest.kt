@@ -56,4 +56,26 @@ class CreateBackupDocumentContractInstrumentedTest {
             }.delete()
         }
     }
+
+    @Test
+    fun openRestoreIntentIsProviderNeutralReadOnlyAndTyped() {
+        val contract = OpenRestoreDocumentContract()
+        val intent = contract.createIntent(ApplicationProvider.getApplicationContext(), Unit)
+
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, intent.action)
+        assertTrue(intent.categories.orEmpty().contains(Intent.CATEGORY_OPENABLE))
+        assertEquals(BACKUP_MIME_TYPE, intent.type)
+        assertTrue(intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+        assertEquals(0, intent.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        assertEquals(0, intent.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        assertIs<RestoreDocumentSelection.Cancelled>(
+            contract.parseResult(Activity.RESULT_CANCELED, null),
+        )
+        assertIs<RestoreDocumentSelection.Selected>(
+            contract.parseResult(
+                Activity.RESULT_OK,
+                Intent().setData(Uri.parse("content://provider/document/restore")),
+            ),
+        )
+    }
 }

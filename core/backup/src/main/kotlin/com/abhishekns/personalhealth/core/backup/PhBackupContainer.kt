@@ -310,10 +310,28 @@ internal class PhBackupContainer internal constructor(
                 limits = BackupLimits(),
             )
 
+        val restore: PhBackupContainer
+            get() = PhBackupContainer(
+                parameters = Argon2idParameters(
+                    memoryKibibytes = OWASP_MINIMUM_MEMORY_KIBIBYTES,
+                    iterations = OWASP_MINIMUM_ITERATIONS,
+                    parallelism = OWASP_MINIMUM_PARALLELISM,
+                ),
+                policy = RESTORE_POLICY,
+                keyDeriver = BouncyCastleArgon2id,
+                secureRandom = SecureRandom(),
+                limits = BackupLimits(),
+            )
+
         internal val PRODUCTION_POLICY = KdfPolicy(
             minimumMemoryKibibytes = OWASP_MINIMUM_MEMORY_KIBIBYTES,
             minimumIterations = OWASP_MINIMUM_ITERATIONS,
             minimumParallelism = OWASP_MINIMUM_PARALLELISM,
+        )
+        internal val RESTORE_POLICY = KdfPolicy(
+            minimumMemoryKibibytes = 1,
+            minimumIterations = 1,
+            minimumParallelism = 1,
         )
 
         private val MAGIC = byteArrayOf('P'.code.toByte(), 'H'.code.toByte(), 'B'.code.toByte(), 'K'.code.toByte())

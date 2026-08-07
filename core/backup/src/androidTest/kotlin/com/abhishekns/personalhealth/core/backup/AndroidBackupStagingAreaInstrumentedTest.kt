@@ -25,4 +25,23 @@ class AndroidBackupStagingAreaInstrumentedTest {
             interrupted.openInput()
         }
     }
+
+    @Test
+    fun restoreRecoveryRemovesInterruptedPlaintextWithoutTouchingBackupStaging() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val backup = AndroidBackupStagingArea(context)
+        val restore = AndroidRestoreStagingArea(context)
+        backup.recover()
+        assertEquals(RestoreStagingRecoveryState.Clean, restore.recoverAtStartup())
+        val backupArtifact = backup.create()
+        val restoreArtifact = restore.create()
+        backupArtifact.openOutput().use { it.write("backup zip".toByteArray()) }
+        restoreArtifact.openOutput().use { it.write("decrypted wellness data".toByteArray()) }
+
+        restore.recover()
+
+        assertEquals(10, backupArtifact.length())
+        assertFailsWith<FileNotFoundException> { restoreArtifact.openInput() }
+        backup.recover()
+    }
 }

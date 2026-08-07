@@ -46,6 +46,12 @@ internal data class ExpectedBackupCategory(
     val recordCount: Int,
 )
 
+internal data class DecodedBackupPayload(
+    val createdAt: Instant,
+    val categories: List<RestoreCategoryPreview>,
+    val records: List<RestoredBackupRecord>,
+)
+
 internal class BackupPayloadCodec(
     private val limits: BackupLimits,
 ) {
@@ -68,6 +74,17 @@ internal class BackupPayloadCodec(
             "Expanded payload limit exceeded"
         }
         verifyZip(plaintext, expectedCategories)
+    }
+
+    fun readRestore(
+        plaintext: InputStream,
+        plaintextLength: Long,
+        restoreCategories: Map<BackupCategoryId, ReleasedRestoreCategory<out com.abhishekns.personalhealth.core.model.RecordPayload>>,
+    ): DecodedBackupPayload {
+        require(plaintextLength in 1..limits.maximumExpandedBytes) {
+            "Expanded payload limit exceeded"
+        }
+        return readRestoreZip(plaintext, restoreCategories)
     }
 
     internal inner class BackupPayloadPreparation(
@@ -261,6 +278,128 @@ internal class BackupPayloadCodec(
                     zip.closeEntry()
                 }
             require(zip.nextEntry == null) { "Unexpected ZIP entries" }
+        }
+    }
+
+    private fun readRestoreZip(
+        plaintext: InputStream,
+        restoreCategories: Map<BackupCategoryId, ReleasedRestoreCategory<out com.abhishekns.personalhealth.core.model.RecordPayload>>,
+    ): DecodedBackupPayload {
+        val expanded = ExpandedCounter(limits.maximumExpandedBytes, limits.maximumEntries)
+        ZipInputStream(plaintext, Charsets.UTF_8).use { zip ->
+            val manifest = StrictJsonParser(
+                nextEntry(zip, "manifest.json", expanded),
+                limits.json,
+            ).parse().objectValue()
+            zip.closeEntry()
+            val expectedCategories = expectedRestoreCategories(manifest, restoreCategories)
+            val hashes = validateManifest(manifest, expectedCategories)
+            requireContent(
+                nextEntry(zip, MANIFEST_SCHEMA_PATH, expanded),
+                SchemaAssets.manifest,
+                "Manifest schema differs",
+            )
+            zip.closeEntry()
+            requireContent(
+                nextEntry(zip, CATEGORY_SCHEMA_PATH, expanded),
+                SchemaAssets.category,
+                "Category schema differs",
+            )
+            zip.closeEntry()
+            val records = mutableListOf<RestoredBackupRecord>()
+            expectedCategories.values
+                .filter { it.recordCount > 0 }
+                .sortedBy { it.category.id.value }
+                .forEach { expected ->
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val input = DigestInputStream(
+                        nextEntry(
+                            zip,
+                            "data/${expected.category.id.value}.json",
+                            expanded,
+                        ),
+                        digest,
+                    )
+                    val root = StrictJsonParser(input, limits.json).parse().objectValue()
+                    verifyCategoryRoot(root, expected)
+                    require(digest.digest().toHex() == hashes.getValue(expected.category.id)) {
+                        "Category checksum mismatch"
+                    }
+                    val contract = requireNotNull(restoreCategories[expected.category.id])
+                    root.array("records").values.forEach { value ->
+                        records += RestoredBackupRecord(
+                            category = expected.category.id,
+                            record = BackupRecordJsonDecoder.decode(value.objectValue(), contract),
+                            contract = contract,
+                        )
+                    }
+                    zip.closeEntry()
+                }
+            require(zip.nextEntry == null) { "Unexpected ZIP entries" }
+            require(records.size == expectedCategories.values.sumOf { it.recordCount }) {
+                "Backup record total mismatch"
+            }
+            require(records.map { it.record.recordId }.toSet().size == records.size) {
+                "Duplicate record identity across categories"
+            }
+            val revisionIds = records.flatMap { record ->
+                record.record.revisions.map { it.revisionId }
+            }
+            require(revisionIds.toSet().size == revisionIds.size) {
+                "Duplicate revision identity across records"
+            }
+            return DecodedBackupPayload(
+                createdAt = Instant.parse(manifest.string("createdAt")),
+                categories = expectedCategories.values.map {
+                    RestoreCategoryPreview(
+                        category = it.category.id,
+                        schemaVersion = it.category.schemaVersion,
+                        recordCount = it.recordCount,
+                    )
+                },
+                records = records,
+            )
+        }
+    }
+
+    private fun expectedRestoreCategories(
+        manifest: JsonValue.ObjectValue,
+        restoreCategories: Map<BackupCategoryId, ReleasedRestoreCategory<out com.abhishekns.personalhealth.core.model.RecordPayload>>,
+    ): Map<BackupCategoryId, ExpectedBackupCategory> {
+        manifest.requireFields(
+            "appVersion",
+            "categories",
+            "containerVersion",
+            "createdAt",
+            "payloadSchemaVersion",
+        )
+        require(manifest.int("containerVersion") == PhBackupContainer.VERSION) {
+            "Unsupported manifest container version"
+        }
+        require(manifest.int("payloadSchemaVersion") == PAYLOAD_SCHEMA_VERSION) {
+            "Unsupported payload schema version"
+        }
+        val values = manifest.array("categories").values
+        require(values.isNotEmpty() && values.size <= MAXIMUM_BACKUP_CATEGORIES) {
+            "Manifest category count mismatch"
+        }
+        return values.associate { value ->
+            val category = value.objectValue()
+            val id = BackupCategoryId(category.string("id"))
+            val contract = requireNotNull(restoreCategories[id]) {
+                "Unsupported backup category"
+            }
+            val schemaVersion = category.int("schemaVersion")
+            require(schemaVersion == contract.category.schemaVersion.value) {
+                "Unsupported category schema version"
+            }
+            val recordCount = category.int("recordCount")
+            require(recordCount in 0..limits.maximumRecordsPerCategory) {
+                "Category record count limit exceeded"
+            }
+            id to ExpectedBackupCategory(contract.category, recordCount)
+        }.also {
+            require(it.size == values.size) { "Duplicate manifest category" }
         }
     }
 

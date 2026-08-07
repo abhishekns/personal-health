@@ -131,6 +131,7 @@ class RecordMappingsTest {
                 "MIGRATION",
                 "INTEGRITY",
                 "BACKUP",
+                "RESTORE",
             ),
             AuditEventType.entries.map { it.name }.toSet(),
         )

@@ -78,6 +78,25 @@ internal interface WellnessRecordDao {
     ): RecordAggregate?
 
     @Transaction
+    @Query("SELECT * FROM wellness_records WHERE record_id = :recordId")
+    suspend fun findByRecordId(recordId: String): RecordAggregate?
+
+    @Transaction
+    @Query("SELECT * FROM wellness_records WHERE source_identity_key = :sourceIdentityKey")
+    suspend fun findBySourceIdentity(sourceIdentityKey: String): RecordAggregate?
+
+    @Transaction
+    @Query(
+        """
+        SELECT wellness_records.* FROM wellness_records
+        INNER JOIN record_revisions
+            ON record_revisions.record_id = wellness_records.record_id
+        WHERE record_revisions.revision_id = :revisionId
+        """,
+    )
+    suspend fun findByRevisionId(revisionId: String): RecordAggregate?
+
+    @Transaction
     @Query(
         """
         SELECT * FROM wellness_records

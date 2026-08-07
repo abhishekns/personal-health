@@ -21,6 +21,34 @@ class AndroidBackupStagingArea(context: Context) : BackupStagingArea {
     }
 }
 
+class AndroidRestoreStagingArea(context: Context) : BackupStagingArea {
+    private val delegate = FileBackupStagingArea(
+        File(context.noBackupFilesDir, STAGING_DIRECTORY),
+    )
+
+    override fun recover() = delegate.recover()
+
+    fun recoverAtStartup(): RestoreStagingRecoveryState =
+        try {
+            recover()
+            RestoreStagingRecoveryState.Clean
+        } catch (failure: Exception) {
+            RestoreStagingRecoveryState.Failed(failure)
+        }
+
+    override fun create(): BackupStagedFile = delegate.create()
+
+    private companion object {
+        const val STAGING_DIRECTORY = "restore-staging"
+    }
+}
+
+sealed interface RestoreStagingRecoveryState {
+    data object Clean : RestoreStagingRecoveryState
+
+    data class Failed(val cause: Exception) : RestoreStagingRecoveryState
+}
+
 internal class FileBackupStagingArea(
     private val directory: File,
 ) : BackupStagingArea {

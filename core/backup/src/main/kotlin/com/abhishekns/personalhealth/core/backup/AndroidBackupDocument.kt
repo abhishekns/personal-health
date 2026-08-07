@@ -33,6 +33,21 @@ class CreateBackupDocumentContract :
     }
 }
 
+class OpenRestoreDocumentContract :
+    ActivityResultContract<Unit, RestoreDocumentSelection>() {
+    override fun createIntent(context: Context, input: Unit): Intent =
+        Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(BACKUP_MIME_TYPE)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+    override fun parseResult(resultCode: Int, intent: Intent?): RestoreDocumentSelection {
+        if (resultCode != Activity.RESULT_OK) return RestoreDocumentSelection.Cancelled
+        val uri = intent?.data ?: return RestoreDocumentSelection.Cancelled
+        return RestoreDocumentSelection.Selected(UnboundAndroidRestoreDocument(uri))
+    }
+}
+
 class AndroidBackupDocumentGateway(
     private val resolver: ContentResolver,
 ) {
@@ -42,6 +57,15 @@ class AndroidBackupDocumentGateway(
             val unbound = selection.document as? UnboundAndroidBackupDocument
                 ?: return selection
             BackupDocumentSelection.Selected(ContentResolverBackupDocument(resolver, unbound.uri))
+        }
+    }
+
+    fun bind(selection: RestoreDocumentSelection): RestoreDocumentSelection = when (selection) {
+        RestoreDocumentSelection.Cancelled -> selection
+        is RestoreDocumentSelection.Selected -> {
+            val unbound = selection.document as? UnboundAndroidRestoreDocument
+                ?: return selection
+            RestoreDocumentSelection.Selected(ContentResolverRestoreDocument(resolver, unbound.uri))
         }
     }
 }
@@ -56,6 +80,14 @@ private class UnboundAndroidBackupDocument(
     override fun persistedLength(): Long? = error("Document must be bound to ContentResolver")
 
     override fun delete(): Boolean = error("Document must be bound to ContentResolver")
+}
+
+private class UnboundAndroidRestoreDocument(
+    val uri: Uri,
+) : RestoreDocument {
+    override fun openInput(): InputStream = error("Document must be bound to ContentResolver")
+
+    override fun persistedLength(): Long? = error("Document must be bound to ContentResolver")
 }
 
 internal class ContentResolverBackupDocument(
@@ -86,4 +118,28 @@ internal class ContentResolverBackupDocument(
     }
 
     override fun delete(): Boolean = deleteDocument(resolver, uri)
+}
+
+internal class ContentResolverRestoreDocument(
+    private val resolver: ContentResolver,
+    private val uri: Uri,
+) : RestoreDocument {
+    override fun openInput(): InputStream =
+        resolver.openInputStream(uri)
+            ?: throw FileNotFoundException("Selected restore document cannot be opened")
+
+    override fun persistedLength(): Long? = resolver.documentLength(uri)
+}
+
+private fun ContentResolver.documentLength(uri: Uri): Long? {
+    query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+        if (index >= 0 && cursor.moveToFirst() && !cursor.isNull(index)) {
+            return cursor.getLong(index).takeIf { it >= 0 }
+        }
+    }
+    openAssetFileDescriptor(uri, "r")?.use { descriptor ->
+        return descriptor.length.takeIf { it >= 0 }
+    }
+    return null
 }

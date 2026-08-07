@@ -3,8 +3,11 @@ package com.abhishekns.personalhealth.core.backup
 import com.abhishekns.personalhealth.core.data.RecordQuery
 import com.abhishekns.personalhealth.core.data.WellnessRecordRepository
 import com.abhishekns.personalhealth.core.model.RecordPayload
+import com.abhishekns.personalhealth.core.model.RecordId
 import com.abhishekns.personalhealth.core.model.RecordType
+import com.abhishekns.personalhealth.core.model.RevisionId
 import com.abhishekns.personalhealth.core.model.SchemaVersion
+import com.abhishekns.personalhealth.core.model.WellnessRecord
 import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
@@ -38,6 +41,23 @@ fun interface BackupPayloadMapper<P : RecordPayload> {
 fun interface BackupPayloadValidator {
     fun validate(payload: JsonValue.ObjectValue)
 }
+
+fun interface BackupPayloadDecoder<P : RecordPayload> {
+    fun decode(payload: JsonValue.ObjectValue): P
+}
+
+fun interface BackupPayloadSemantics<P : RecordPayload> {
+    fun areEquivalent(
+        local: P,
+        incoming: P,
+    ): Boolean
+}
+
+class ReleasedRestoreCategory<P : RecordPayload>(
+    val category: ReleasedBackupCategory,
+    val payloadDecoder: BackupPayloadDecoder<P>,
+    val payloadSemantics: BackupPayloadSemantics<P>,
+)
 
 interface BackupCategoryReader {
     val category: ReleasedBackupCategory
@@ -189,6 +209,26 @@ class MutableBackupPassphrase private constructor(
                 if (!accepted) owned.fill('\u0000')
             }
         }
+
+        /**
+         * Restore accepts historically valid PHBK v1 secrets without applying today's
+         * creation-strength guidance, while retaining bounded Unicode and one-shot ownership.
+         */
+        fun forRestore(value: CharArray): MutableBackupPassphrase {
+            val owned = try {
+                value.copyOf()
+            } finally {
+                value.fill('\u0000')
+            }
+            var accepted = false
+            try {
+                BackupPassphrasePolicy.RESTORE.requireValid(owned)
+                accepted = true
+                return MutableBackupPassphrase(owned)
+            } finally {
+                if (!accepted) owned.fill('\u0000')
+            }
+        }
     }
 }
 
@@ -228,6 +268,11 @@ internal data class BackupPassphrasePolicy(
             minimumCodePoints = 12,
             maximumCodePoints = 256,
             minimumDistinctCodePoints = 4,
+        )
+        val RESTORE = BackupPassphrasePolicy(
+            minimumCodePoints = 1,
+            maximumCodePoints = 256,
+            minimumDistinctCodePoints = 1,
         )
     }
 }
@@ -278,4 +323,180 @@ sealed interface BackupResult {
         val unverifiedArtifactMayRemain: Boolean,
         val failureAuditWriteFailed: Boolean = false,
     ) : BackupResult
+}
+
+interface RestoreDocument {
+    fun openInput(): InputStream
+
+    fun persistedLength(): Long?
+}
+
+sealed interface RestoreDocumentSelection {
+    data class Selected(val document: RestoreDocument) : RestoreDocumentSelection
+
+    data object Cancelled : RestoreDocumentSelection
+}
+
+class RestoredBackupRecord(
+    val category: BackupCategoryId,
+    val record: WellnessRecord<out RecordPayload>,
+    val contract: ReleasedRestoreCategory<out RecordPayload>,
+)
+
+data class RestoreCategoryPreview(
+    val category: BackupCategoryId,
+    val schemaVersion: SchemaVersion,
+    val recordCount: Int,
+)
+
+sealed interface RestoreConflict {
+    val incomingRecordId: RecordId
+
+    data class RecordIdentity(
+        override val incomingRecordId: RecordId,
+        val localRevisionId: RevisionId,
+        val incomingRevisionId: RevisionId,
+        val separateCopyAllowed: Boolean,
+    ) : RestoreConflict
+
+    data class SourceIdentity(
+        override val incomingRecordId: RecordId,
+    ) : RestoreConflict
+
+    data class RevisionIdentity(
+        override val incomingRecordId: RecordId,
+        val incomingRevisionId: RevisionId,
+        val separateCopyAllowed: Boolean,
+    ) : RestoreConflict
+}
+
+data class RestorePreview(
+    val containerVersion: Int,
+    val createdAt: Instant,
+    val categories: List<RestoreCategoryPreview>,
+    val conflicts: List<RestoreConflict>,
+    val identicalRecordCount: Int,
+)
+
+enum class RestoreConflictResolution {
+    KEEP_LOCAL,
+    RESTORE_SEPARATE_COPY,
+    CANCEL,
+}
+
+data class RestoreConfirmation(
+    val selectedCategories: Set<BackupCategoryId>,
+    val conflictResolutions: Map<RecordId, RestoreConflictResolution>,
+)
+
+data class RestoreInspection(
+    val conflicts: List<RestoreConflict>,
+    val identicalRecordCount: Int,
+)
+
+data class RestoreApplyCommand(
+    val records: List<RestoredBackupRecord>,
+    val selectedCategories: Set<BackupCategoryId>,
+    val conflictResolutions: Map<RecordId, RestoreConflictResolution>,
+    val expectedConflicts: List<RestoreConflict>,
+    val restoredAt: Instant,
+    val containerVersion: Int,
+)
+
+sealed interface RestoreGatewayResult {
+    data class Applied(
+        val insertedRecordCount: Int,
+        val skippedRecordCount: Int,
+    ) : RestoreGatewayResult
+
+    data class ConflictsChanged(val conflicts: List<RestoreConflict>) : RestoreGatewayResult
+
+    data object InvalidConflictResolution : RestoreGatewayResult
+
+    data class InvalidRecords(val cause: Throwable) : RestoreGatewayResult
+
+    data class StorageFailure(val cause: Throwable) : RestoreGatewayResult
+
+    data class AuditFailure(val cause: Throwable) : RestoreGatewayResult
+}
+
+interface RestoreGateway {
+    suspend fun inspect(records: List<RestoredBackupRecord>): RestoreInspection
+
+    suspend fun apply(command: RestoreApplyCommand): RestoreGatewayResult
+}
+
+data class RestoreAuditMetadata(
+    val occurredAt: Instant,
+    val result: BackupAuditResult,
+    val containerVersion: Int?,
+    val categories: Set<BackupCategoryId>,
+    val recordCount: Int?,
+    val failureCode: RestoreAuditFailureCode?,
+)
+
+fun interface RestoreAuditSink {
+    suspend fun append(metadata: RestoreAuditMetadata)
+}
+
+enum class RestoreAuditFailureCode {
+    AUDIT,
+    CANCELLED,
+    DOCUMENT_READ,
+    AUTHENTICATION,
+    SCHEMA_VALIDATION,
+    CONFLICT,
+    STORAGE,
+    CLEANUP,
+}
+
+data class RestoreReceipt(
+    val restoredAt: Instant,
+    val containerVersion: Int,
+    val categories: Set<BackupCategoryId>,
+    val insertedRecordCount: Int,
+    val skippedRecordCount: Int,
+)
+
+sealed interface RestoreFailure {
+    data object Cancelled : RestoreFailure
+
+    data class DocumentUnreadable(val cause: Throwable) : RestoreFailure
+
+    data class Authentication(val cause: Throwable) : RestoreFailure
+
+    data class Validation(val cause: Throwable) : RestoreFailure
+
+    data class ConflictResolutionRequired(val conflicts: List<RestoreConflict>) : RestoreFailure
+
+    data object NoCategoriesSelected : RestoreFailure
+
+    data class UnknownCategories(val categories: Set<BackupCategoryId>) : RestoreFailure
+
+    data class Storage(val cause: Throwable) : RestoreFailure
+
+    data class AuditWrite(val cause: Throwable) : RestoreFailure
+}
+
+sealed interface RestorePreviewResult {
+    data class Ready(val session: RestoreSession) : RestorePreviewResult
+
+    data class Failure(
+        val reason: RestoreFailure,
+        val plaintextCleanupFailed: Boolean,
+        val failureAuditWriteFailed: Boolean = false,
+    ) : RestorePreviewResult
+}
+
+sealed interface RestoreResult {
+    data class Success(
+        val receipt: RestoreReceipt,
+        val plaintextCleanupFailed: Boolean = false,
+    ) : RestoreResult
+
+    data class Failure(
+        val reason: RestoreFailure,
+        val plaintextCleanupFailed: Boolean,
+        val failureAuditWriteFailed: Boolean = false,
+    ) : RestoreResult
 }

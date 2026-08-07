@@ -40,6 +40,7 @@ internal enum class AuditEventType {
     MIGRATION,
     INTEGRITY,
     BACKUP,
+    RESTORE,
 }
 
 internal enum class AuditResult {
@@ -281,7 +282,7 @@ private fun RecordTime.toEncoded(): EncodedRecordTime = when (this) {
     )
 }
 
-private fun Provenance.sourceIdentityKey(): String? {
+internal fun Provenance.sourceIdentityKey(): String? {
     val externalId = details.externalRecordId.knownValue() ?: return null
     val application = details.application.knownValue().orEmpty()
     val input = "${originType.name}\u0000$application\u0000$externalId"

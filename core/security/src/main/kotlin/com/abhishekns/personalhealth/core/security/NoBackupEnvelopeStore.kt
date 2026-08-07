@@ -39,6 +39,7 @@ internal class NoBackupEnvelopeStore(
         if (envelopeFile.exists()) {
             throw IOException("Wrapped-key envelope already exists")
         }
+
         if (stagingFile.exists()) {
             throw IOException("Stale wrapped-key envelope staging file exists")
         }
@@ -62,6 +63,29 @@ internal class NoBackupEnvelopeStore(
             }
             throw error
         }
+    }
+
+    fun hasArtifacts(): Boolean =
+        when {
+            !directory.exists() -> false
+            !directory.isDirectory -> true
+            else -> directory.listFiles()?.isNotEmpty() != false
+        }
+
+    fun removeArtifacts(): Boolean {
+        return removeRecursively(directory) && !hasArtifacts()
+    }
+
+    private fun removeRecursively(file: File): Boolean {
+        if (!file.exists()) return true
+        if (Files.isSymbolicLink(file.toPath())) return file.delete()
+        if (file.isDirectory) {
+            val children = file.listFiles() ?: return file.delete()
+            children.forEach { child ->
+                if (!removeRecursively(child)) return false
+            }
+        }
+        return file.delete()
     }
 
     internal companion object {

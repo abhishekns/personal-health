@@ -9,6 +9,9 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 internal interface WellnessRecordDao {
+    @Query("SELECT COUNT(*) FROM wellness_records")
+    suspend fun countAllRecords(): Long
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertRecord(record: RecordEntity): Long
 

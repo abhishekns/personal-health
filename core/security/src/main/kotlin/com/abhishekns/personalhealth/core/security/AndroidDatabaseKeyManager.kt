@@ -29,17 +29,44 @@ import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 
+private const val DATABASE_WRAPPING_KEY_ALIAS =
+    "personal-health.database-key-wrapping.v1"
+
 class AndroidDatabaseKeyManager(
     context: Context,
 ) : DatabaseKeyManager {
+    private val envelopeStore = NoBackupEnvelopeStore(context.applicationContext)
     private val delegate = DefaultDatabaseKeyManager(
-        envelopeStore = NoBackupEnvelopeStore(context.applicationContext),
+        envelopeStore = envelopeStore,
         wrappingKeyProvider = AndroidKeystoreWrappingKeyProvider(
             context.applicationContext,
         ),
     )
 
     override fun acquire(): DatabaseKeyState = delegate.acquire()
+
+    fun removeWrappedKeyEnvelopeArtifacts(): Boolean = envelopeStore.removeArtifacts()
+
+    fun hasWrappedKeyEnvelopeArtifacts(): Boolean = envelopeStore.hasArtifacts()
+
+    fun removeWrappingKey(): Boolean {
+        val keyStore = androidKeyStore()
+        if (keyStore.containsAlias(DATABASE_WRAPPING_KEY_ALIAS)) {
+            keyStore.deleteEntry(DATABASE_WRAPPING_KEY_ALIAS)
+        }
+        return !keyStore.containsAlias(DATABASE_WRAPPING_KEY_ALIAS)
+    }
+
+    fun hasWrappingKey(): Boolean =
+        androidKeyStore().containsAlias(DATABASE_WRAPPING_KEY_ALIAS)
+
+    private fun androidKeyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply {
+        load(null)
+    }
+
+    private companion object {
+        const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    }
 }
 
 private class AndroidKeystoreWrappingKeyProvider(
@@ -48,7 +75,7 @@ private class AndroidKeystoreWrappingKeyProvider(
     override fun load(): WrappingKey? {
         val keyStore = openKeyStore()
         val key = try {
-            keyStore.getKey(KEY_ALIAS, null)
+            keyStore.getKey(DATABASE_WRAPPING_KEY_ALIAS, null)
         } catch (error: UnrecoverableKeyException) {
             throw WrappingKeyException(
                 KeyUnavailableReason.KEYSTORE_UNAVAILABLE,
@@ -135,7 +162,7 @@ private class AndroidKeystoreWrappingKeyProvider(
         }
 
         val builder = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
+            DATABASE_WRAPPING_KEY_ALIAS,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
             .setKeySize(KEY_SIZE_BITS)
@@ -197,9 +224,9 @@ private class AndroidKeystoreWrappingKeyProvider(
 
     private companion object {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        const val KEY_ALIAS = "personal-health.database-key-wrapping.v1"
         const val KEY_SIZE_BITS = 256
     }
+
 }
 
 private class AndroidWrappingKey(
@@ -224,6 +251,7 @@ private class AndroidWrappingKey(
                 error,
             )
         }
+
         val nonce = cipher.iv
         if (nonce.size != WrappedKeyEnvelopeCodec.NONCE_SIZE_BYTES) {
             throw WrappingKeyException(KeyUnavailableReason.KEYSTORE_UNAVAILABLE)

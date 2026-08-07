@@ -291,7 +291,7 @@ internal class PhBackupContainer internal constructor(
     )
 
     companion object {
-        const val VERSION = 1
+        const val VERSION = BACKUP_CONTAINER_VERSION
         const val HEADER_LENGTH = 67
         const val OWASP_MINIMUM_MEMORY_KIBIBYTES = 19 * 1024
         const val OWASP_MINIMUM_ITERATIONS = 2

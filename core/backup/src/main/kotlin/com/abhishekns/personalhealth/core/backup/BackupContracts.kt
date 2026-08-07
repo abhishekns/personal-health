@@ -12,6 +12,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
 
+const val BACKUP_CONTAINER_VERSION = 1
+
 @JvmInline
 value class BackupCategoryId(val value: String) {
     init {

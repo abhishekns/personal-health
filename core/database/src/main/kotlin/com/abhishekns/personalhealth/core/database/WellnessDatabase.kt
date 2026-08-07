@@ -29,6 +29,8 @@ abstract class WellnessDatabase : RoomDatabase() {
 
     internal abstract fun wellnessRecords(): WellnessRecordDao
 
+    suspend fun aggregateRecordCount(): Long = wellnessRecords().countAllRecords()
+
     internal fun retainKeyMaterial(material: DatabaseKeyMaterial) {
         check(retainedKeyMaterial == null) { "Database key material already retained" }
         retainedKeyMaterial = material
@@ -44,7 +46,7 @@ abstract class WellnessDatabase : RoomDatabase() {
     }
 
     companion object {
-        internal const val VERSION = 4
+        const val VERSION = 4
 
         internal val SCHEMA_CALLBACK = object : Callback() {
             override fun onCreate(db: SupportSQLiteDatabase) {

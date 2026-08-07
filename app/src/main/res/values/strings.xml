@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Personal Health</string>
+    <string name="startup_loading">Opening your private wellness data</string>
+    <string name="startup_ready">Your private wellness data is ready</string>
+    <string name="recovery_required">Action is needed to open your data</string>
+    <string name="recovery_database_unreadable">The encrypted data could not be opened. Your existing data was not replaced.</string>
+    <string name="recovery_key_unavailable">The device security key is unavailable. Your existing encrypted data was not replaced.</string>
+    <string name="recovery_restore_cleanup">Private restore files could not be removed. Retry before continuing.</string>
+    <string name="recovery_deletion_incomplete">Some app-owned private data remains. Retry complete deletion.</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_complete_reset">Delete app data and start over</string>
+    <string name="action_delete_local_data">Delete all local data</string>
+    <string name="delete_confirmation_title">Delete all local wellness data?</string>
+    <string name="delete_confirmation_scope">This permanently deletes records, history, audit data, temporary files, preferences, and local security keys stored by this app.</string>
+    <string name="delete_confirmation_external_backups">Encrypted backup documents you saved elsewhere are not deleted.</string>
+    <string name="status_loading_description">Loading is in progress.</string>
+    <string name="status_ready_description">Local data is available.</string>
+    <string name="status_recovery_description">Recovery action is required.</string>
+    <string name="retry_action_description">Retry opening private local data</string>
+    <string name="complete_reset_action_description">Permanently delete app-owned local data and start over</string>
+    <string name="delete_action_description">Permanently delete all app-owned local wellness data</string>
+</resources>

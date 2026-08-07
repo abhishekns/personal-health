@@ -66,6 +66,27 @@ class AndroidDatabaseKeyManagerInstrumentedTest {
         assertFalse(keyStore().containsAlias(KEY_ALIAS))
     }
 
+    @Test
+    fun completeKeyRemovalDeletesEnvelopeStagingAndUnknownCryptographicArtifacts() {
+        val manager = AndroidDatabaseKeyManager(context)
+        assertIs<DatabaseKeyState.FirstUse>(manager.acquire()).material.close()
+        val cryptographicDirectory = File(
+            context.noBackupFilesDir,
+            NoBackupEnvelopeStore.CRYPTOGRAPHIC_DIRECTORY,
+        )
+        File(cryptographicDirectory, NoBackupEnvelopeStore.STAGING_FILE_NAME)
+            .writeText("interrupted")
+        File(cryptographicDirectory, "future-sensitive-artifact")
+            .writeText("sensitive")
+
+        assertTrue(manager.removeWrappedKeyEnvelopeArtifacts())
+        assertTrue(manager.removeWrappingKey())
+        assertFalse(manager.hasWrappedKeyEnvelopeArtifacts())
+        assertFalse(manager.hasWrappingKey())
+        assertTrue(manager.removeWrappedKeyEnvelopeArtifacts())
+        assertTrue(manager.removeWrappingKey())
+    }
+
     private fun deleteStorage() {
         File(
             context.noBackupFilesDir,

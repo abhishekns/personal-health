@@ -1,8 +1,10 @@
 package com.abhishekns.personalhealth.core.domain
 
 import com.abhishekns.personalhealth.core.model.FieldPath
+import com.abhishekns.personalhealth.core.model.Provenance
 import com.abhishekns.personalhealth.core.model.RecordPayload
 import com.abhishekns.personalhealth.core.model.RecordRevision
+import com.abhishekns.personalhealth.core.model.RecordTime
 import com.abhishekns.personalhealth.core.model.RevisionChange
 import com.abhishekns.personalhealth.core.model.WellnessRecord
 import java.time.Instant
@@ -38,6 +40,8 @@ class CorrectionPolicy(
         replacement: P,
         changedFields: Set<FieldPath>,
         correctedAt: Instant,
+        replacementEventTime: RecordTime? = null,
+        replacementProvenance: Provenance? = null,
         reason: String? = null,
     ): CorrectionOutcome<P> {
         when (val validation = validator.validate(record)) {
@@ -63,7 +67,7 @@ class CorrectionPolicy(
             recordId = record.recordId,
             number = current.number.next(),
             payload = replacement,
-            provenance = current.provenance,
+            provenance = replacementProvenance ?: current.provenance,
             createdAt = correctedAt,
             change = RevisionChange.Correction(
                 previousRevisionId = current.revisionId,
@@ -72,6 +76,7 @@ class CorrectionPolicy(
             ),
         )
         val corrected = record.copy(
+            eventTime = replacementEventTime ?: record.eventTime,
             modifiedAt = correctedAt,
             revisions = record.revisions + revision,
         )

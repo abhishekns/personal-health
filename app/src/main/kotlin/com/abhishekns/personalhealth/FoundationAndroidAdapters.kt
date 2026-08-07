@@ -65,6 +65,10 @@ internal class AndroidEncryptedStorageSession(
     suspend fun aggregateRecordCount(): Long? = accessLock.withLock {
         database?.aggregateRecordCount()
     }
+
+    suspend fun requireOpenDatabase(): WellnessDatabase = accessLock.withLock {
+        checkNotNull(database) { "Encrypted storage is not ready" }
+    }
 }
 
 internal class AndroidDeletionStateStore(

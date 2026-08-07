@@ -5,8 +5,10 @@ import com.abhishekns.personalhealth.core.domain.CreateRecordCommand
 import com.abhishekns.personalhealth.core.domain.StatusTransitionError
 import com.abhishekns.personalhealth.core.domain.StructuralValidationError
 import com.abhishekns.personalhealth.core.model.FieldPath
+import com.abhishekns.personalhealth.core.model.Provenance
 import com.abhishekns.personalhealth.core.model.RecordId
 import com.abhishekns.personalhealth.core.model.RecordPayload
+import com.abhishekns.personalhealth.core.model.RecordTime
 import com.abhishekns.personalhealth.core.model.RecordType
 import com.abhishekns.personalhealth.core.model.RevisionId
 import com.abhishekns.personalhealth.core.model.WellnessRecord
@@ -35,6 +37,8 @@ data class CorrectRecordCommand<P : RecordPayload>(
     val replacement: P,
     val changedFields: Set<FieldPath>,
     val correctedAt: Instant,
+    val replacementEventTime: RecordTime? = null,
+    val replacementProvenance: Provenance? = null,
     val reason: String? = null,
 )
 

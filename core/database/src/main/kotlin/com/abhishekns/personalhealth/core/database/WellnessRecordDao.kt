@@ -135,7 +135,11 @@ internal interface WellnessRecordDao {
         """
         UPDATE wellness_records
         SET modified_at = :modifiedAt,
-            current_revision_number = :newRevisionNumber
+            current_revision_number = :newRevisionNumber,
+            event_time_kind = :eventTimeKind,
+            event_time_value = :eventTimeValue,
+            event_time_offset_seconds = :eventTimeOffsetSeconds,
+            event_time_precision = :eventTimePrecision
         WHERE record_id = :recordId
           AND record_type = :recordType
           AND schema_version = :schemaVersion
@@ -150,6 +154,10 @@ internal interface WellnessRecordDao {
         expectedRevisionNumber: Int,
         expectedModifiedAt: String,
         newRevisionNumber: Int,
+        eventTimeKind: String,
+        eventTimeValue: String,
+        eventTimeOffsetSeconds: Int?,
+        eventTimePrecision: String,
         modifiedAt: String,
     ): Int
 

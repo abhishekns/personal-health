@@ -266,13 +266,13 @@ private fun RecordEntity.toRecordTime(): RecordTime {
     }
 }
 
-private data class EncodedRecordTime(
+internal data class EncodedRecordTime(
     val kind: String,
     val value: String,
     val offsetSeconds: Int?,
 )
 
-private fun RecordTime.toEncoded(): EncodedRecordTime = when (this) {
+internal fun RecordTime.toEncoded(): EncodedRecordTime = when (this) {
     is RecordTime.DateOnly -> EncodedRecordTime("DATE", date.toString(), null)
     is RecordTime.InstantValue -> EncodedRecordTime("INSTANT", instant.toStorageText(), null)
     is RecordTime.OffsetDateTimeValue -> EncodedRecordTime(

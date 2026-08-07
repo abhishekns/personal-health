@@ -25,11 +25,12 @@ class PersonalHealthApplication : Application() {
     lateinit var diagnostics: LocalDiagnosticsProvider
         private set
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var encryptedStorage: AndroidEncryptedStorageSession
 
     override fun onCreate() {
         super.onCreate()
         val keyManager = AndroidDatabaseKeyManager(this)
-        val encryptedStorage = AndroidEncryptedStorageSession(
+        encryptedStorage = AndroidEncryptedStorageSession(
             EncryptedDatabaseBootstrap(
                 this,
                 keyManager,
@@ -63,4 +64,7 @@ class PersonalHealthApplication : Application() {
         }
         backupDocumentGateway = AndroidBackupDocumentGateway(contentResolver)
     }
+
+    internal suspend fun wellnessRuntime(): WellnessRuntime =
+        WellnessRuntime(this, encryptedStorage.requireOpenDatabase())
 }

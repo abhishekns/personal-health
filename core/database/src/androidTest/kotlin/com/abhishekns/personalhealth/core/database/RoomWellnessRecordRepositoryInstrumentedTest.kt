@@ -158,6 +158,37 @@ class RoomWellnessRecordRepositoryInstrumentedTest {
     }
 
     @Test
+    fun correctionPersistsReplacementEventTimeWithTheNewRevision() = runTest {
+        val repository = repository()
+        val initial = assertIs<CreateRecordResult.Created<TestPayload>>(
+            repository.create(command("before-time-correction")),
+        ).record
+        val replacementTime = RecordTime.offsetDateTime(
+            java.time.LocalDateTime.parse("2026-08-07T09:30:00"),
+            java.time.ZoneOffset.ofHoursMinutes(5, 30),
+            TimePrecision.MINUTE,
+        ).valid()
+
+        val corrected = assertIs<CorrectRecordResult.Corrected<TestPayload>>(
+            repository.correct(
+                CorrectRecordCommand(
+                    recordId = initial.recordId,
+                    expectedVersion = initial.expectedVersion(),
+                    replacement = TestPayload("after-time-correction"),
+                    changedFields = setOf(valueField),
+                    correctedAt = initial.modifiedAt.plusSeconds(1),
+                    replacementEventTime = replacementTime,
+                    reason = "corrected occurrence time",
+                ),
+            ),
+        ).record
+
+        assertEquals(replacementTime, corrected.eventTime)
+        assertEquals(replacementTime, repository.read(corrected.recordId)?.eventTime)
+        assertEquals(2, repository.read(corrected.recordId)?.revisions?.size)
+    }
+
+    @Test
     fun provenanceRoundTripsRestoreAcquisitionWithoutChangingOrigin() = runTest {
         val repository = repository()
         val provenance = provenance(
